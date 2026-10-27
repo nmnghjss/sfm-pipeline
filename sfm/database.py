@@ -169,6 +169,56 @@ def read_all_keypoints(database_path):
     return keypoints_dict, image_names
 
 
+def sample_calibration_image_list(
+    database_path,
+    image_list_path,
+    images_per_subfolder=10,
+):
+    if images_per_subfolder < 1:
+        raise ValueError("images_per_subfolder must be at least 1")
+
+    db = COLMAPDatabase.connect(database_path)
+    try:
+        image_names = [
+            row[0]
+            for row in db.execute("SELECT name FROM images ORDER BY name")
+        ]
+    finally:
+        db.close()
+
+    images_by_subfolder = {}
+    for image_name in image_names:
+        subfolder = os.path.dirname(image_name.replace("\\", "/"))
+        images_by_subfolder.setdefault(subfolder, []).append(image_name)
+
+    calibration_images = []
+    for subfolder in sorted(images_by_subfolder):
+        subfolder_images = images_by_subfolder[subfolder]
+        if len(subfolder_images) > images_per_subfolder:
+            sample_indices = np.linspace(
+                0,
+                len(subfolder_images) - 1,
+                num=images_per_subfolder,
+                dtype=int,
+            )
+            subfolder_images = [
+                subfolder_images[index] for index in sample_indices
+            ]
+        calibration_images.extend(subfolder_images)
+
+    if not calibration_images:
+        raise RuntimeError(
+            "Cannot create calibration image list: no images found in the COLMAP database"
+        )
+
+    os.makedirs(os.path.dirname(image_list_path) or ".", exist_ok=True)
+    with open(image_list_path, "w", encoding="utf-8") as image_list_file:
+        image_list_file.write("\n".join(calibration_images))
+        image_list_file.write("\n")
+
+    return calibration_images
+
+
 def get_matched_image_pairs(database_path):
     """
     读取 COLMAP 数据库中匹配图像对的个数。

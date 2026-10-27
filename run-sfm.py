@@ -31,7 +31,13 @@ from utils.utils import (
     clear_folder,
     move_files,
 )
-from sfm.database import ReadColmapDatabase, filter_matches_by_inliers, read_all_keypoints, get_matched_image_pairs
+from sfm.database import (
+    ReadColmapDatabase,
+    filter_matches_by_inliers,
+    read_all_keypoints,
+    get_matched_image_pairs,
+    sample_calibration_image_list,
+)
 from utils.visualization import visualize_image_pairs, draw_keypoints_on_image
 from lidar_tools.calibration_utils import build_prior_cameras_from_calibration
 
@@ -39,6 +45,7 @@ from sfm.match_utils import compute_matched_image_pairs_by_pose_prior
 from sfm.prior_utils import filter_and_reindex_prior_data
 from sfm.database import initialize_colmap_database, initialize_colmap_database_from_prior_camera_file
 from sfm.feature_extractor_cmd import get_feature_extractor_cmd
+from sfm.single_view_calibrate_cmd import get_single_view_calibrate_cmd
 from sfm.match_cmd import (
     get_exhaustive_matcher_cmd,
     get_sequential_matcher_cmd,
@@ -129,6 +136,7 @@ parser.add_argument("--visualize_keypoints", "-viskpts", action="store_true", he
 parser.add_argument("--clean", action="store_true", help="Whether to clean the output directory")
 parser.add_argument("--external_feature", "-ef", action="store_true", help="Whether to use external feature extraction instead of COLMAP's built-in methods")
 parser.add_argument("--external_match", "-em", action="store_true", help="Whether to use external feature matcher instead of COLMAP's built-in methods")
+parser.add_argument("--single_view_calibrate", action="store_true", help="Calibrate camera intrinsics with COLMAP single_view_calibrator after feature extraction")
 parser.add_argument("--farest_image_distance", "-fid", type=float, default=400.0, help="Maximum distance between images for spatial matching")
 parser.add_argument("--max_matches_per_image", "-mpi", type=int, default=100,
                     help="Max number of similar images to match per image (for nearest_k/quick strategies)")
@@ -386,6 +394,7 @@ else:
 
 colmap_command = args.colmap_executable if args.colmap_executable else colmap_path
 
+anycalib_gen_path = os.path.join(current_path, "checkpoints/colmap_dep/anycalib_gen_v1.0.0_322x322.onnx")
 bruteforce_match_path = os.path.join(current_path, "checkpoints/colmap_dep/bruteforce-matcher.onnx")
 sift_lightglue_match_path = os.path.join(current_path, "checkpoints/colmap_dep/sift-lightglue.onnx")
 aliked_lightglue_match_path = os.path.join(current_path, "checkpoints/colmap_dep/aliked-lightglue.onnx")
@@ -694,6 +703,43 @@ else:
     feature_extraction_time = time.time() - t0
     logger.info(f"Feature extraction done in {feature_extraction_time:.2f} s")
 
+# ======================== AnyCalib camera calibration (optional) ==========================
+if args.single_view_calibrate:
+    calibrate_images_list_path = os.path.join(distorted_sparse_path, "calibrate_images_list.txt")
+    try:
+        calibrate_image_names = sample_calibration_image_list(
+            database_path=database_path,
+            image_list_path=calibrate_images_list_path,
+            images_per_subfolder=10
+        )
+    except RuntimeError as error:
+        logger.error("Cannot run single-view calibration: %s", error)
+    logger.info(
+        "Selected %d calibration images from the database; list: %s",
+        len(calibrate_image_names), calibrate_images_list_path
+    )
+    logger.info("Starting single-view camera calibration with COLMAP ...")
+    single_view_calibrate_cmd = get_single_view_calibrate_cmd(
+        colmap_command=colmap_command,
+        database_path=database_path,
+        images_path=images_dir,
+        image_list_path=calibrate_images_list_path,
+        log_level=log_level,
+        camera_model=args.camera,
+        use_gpu=use_gpu,
+        anycalib_model_path=anycalib_gen_path
+    )
+    calibration_result = run_subprocess(
+        single_view_calibrate_cmd,
+        logger,
+        monitor_memory=args.monitor_memory,
+        peak_memory=peak_memory,
+    )
+    if calibration_result != 0:
+        logger.error("Single-view camera calibration failed")
+    logger.info("Single-view camera calibration completed successfully")
+
+# ======================== Import prior poses (optional) ==========================
 if args.pos_file:
     pose_importer_cmd = [
         colmap_command, "pose_prior_importer",
