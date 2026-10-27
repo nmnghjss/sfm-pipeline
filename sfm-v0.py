@@ -13,7 +13,10 @@ import os
 import logging
 from argparse import ArgumentParser
 import shutil
+import sys
 import time
+
+from utils.utils import check_operating_system
 
 # This Python script is based on the shell converter script provided in the MipNerF 360 repository.
 parser = ArgumentParser("Colmap converter")
@@ -25,8 +28,29 @@ parser.add_argument("--feature_num", default=8192, type=int)
 parser.add_argument("--colmap_executable", default="", type=str)
 parser.add_argument("--clean", action="store_true")
 args = parser.parse_args()
-colmap_command = '"{}"'.format(args.colmap_executable) if len(args.colmap_executable) > 0 else "colmap"
-colmap_command = "D:\\Programs\\colmap-x64-windows-cuda-4.1.1\\bin\\colmap.exe"  # Hardcoded path to the COLMAP executable
+
+def resource_path() -> str:
+    """Get absolute path for packaged or development scripts."""
+    try:
+        base_path = sys._MEIPASS
+    except AttributeError:
+        base_path = os.path.dirname(os.path.abspath(__file__))
+    return base_path
+
+os_type = check_operating_system()
+current_path = resource_path()
+print(f"Detected operating system: {os_type}")
+if os_type == 'Windows':
+    # colmap_path = os.path.join(current_path, "colmap-x64-windows-cuda-4.0.4/bin/colmap.exe")
+    # colmap_path = os.path.join(current_path, "Release-colmap-ch/colmap.exe")
+    # colmap_path = "D:\\Codes\\Study\\colmap\\build\\src\\colmap\\exe\\Release\\colmap.exe"
+    # colmap_path = "D:\\Programs\\colmap-x64-windows-cuda-4.2.1\\bin\\colmap.exe"
+    # colmap_path = "D:\\Programs\\colmap-x64-windows-cuda-260826-dev_wl\\colmap.exe"
+    colmap_path = os.path.join(current_path, "Release-colmap-dev-4.3.0-wl-20261016/colmap.exe")    
+else:
+    colmap_path = "colmap"
+
+colmap_command = args.colmap_executable if args.colmap_executable else colmap_path
 
 use_gpu = 1 if not args.no_gpu else 0
 
