@@ -25,15 +25,23 @@ def get_feature_extractor_cmd(colmap_command: str,
                           sift_octave_resolution: int = 3, # 3
                           sift_peak_threshold: float = 0.00667, # 0.00667
                           sift_edge_threshold: float = 10.0,    
-                          aliked_n16rot_path: str = "models/aliked_n16rot.pt",
-                          aliked_n32_path: str = "models/aliked_n32.pt",
+                          aliked_n16rot_path: str = "",
+                          aliked_n32_path: str = "",
+                          aliked_n16rot_engine_path: str = "",
+                          aliked_n32_engine_path: str = "",
                           loma_extractor_min_score: float = 0.0,
                           loma_extractor_use_bf16: int = 0,
                           loma_extractor_use_fast_resize: int = 0,
-                          loma_detector_model_path: str = "models/loma_detector.onnx",
-                          loma_descriptor_model_path: str = "models/loma_descriptor_dedode_g.onnx",
-                          loma_descriptor_model_path_bf16: str = "models/loma_descriptor_dedode_g_bf16.onnx",
-                          loma_descriptor_b128_model_path: str = "models/loma_descriptor_dedode_b.onnx"):
+                          loma_detector_model_path: str = "",
+                          loma_descriptor_model_path: str = "",
+                          loma_descriptor_model_path_bf16: str = "",
+                          loma_descriptor_b128_model_path: str = "",
+                          loma_detector_engine_path: str = "",
+                          loma_descriptor_engine_path: str = "",
+                          loma_descriptor_b128_engine_path: str = "",
+                          flexglue_descriptor_dir_path: str = "",
+                          flexglue_descriptor_engine_path: str = "",
+                          flexglue_descriptor_onnx_path: str = ""):
     feat_extraction_cmd = [
         colmap_command, "feature_extractor",
         "--log_level", str(log_level),
@@ -55,9 +63,9 @@ def get_feature_extractor_cmd(colmap_command: str,
         "--FeatureExtraction.gpu_index","-1",
         "--FeatureExtraction.max_image_size", str(max_image_size),
         "--SiftExtraction.max_num_features", str(max_feature_num),
-        "--SiftExtraction.anms_selected_num", str(anms_selected_num),
-        "--SiftExtraction.cell_num", str(cell_num),
-        "--SiftExtraction.per_cell", str(per_cell_num),
+        # "--SiftExtraction.anms_selected_num", str(anms_selected_num),
+        # "--SiftExtraction.cell_num", str(cell_num),
+        # "--SiftExtraction.per_cell", str(per_cell_num),
         "--SiftExtraction.first_octave", str(sift_first_octave), # -1
         "--SiftExtraction.num_octaves", str(sift_num_octaves), # 4
         "--SiftExtraction.octave_resolution", str(sift_octave_resolution), # 3
@@ -71,9 +79,11 @@ def get_feature_extractor_cmd(colmap_command: str,
         # "--SiftExtraction.dsp_max_scale", "3",
         # "--SiftExtraction.dsp_num_scales", "10",
         "--AlikedExtraction.max_num_features", str(max_feature_num),
-        "--AlikedExtraction.min_score", "0.2", # 0.2
+        "--AlikedExtraction.min_score", "0.0", # 0.2
         "--AlikedExtraction.n16rot_model_path", aliked_n16rot_path,
         "--AlikedExtraction.n32_model_path", aliked_n32_path,
+        "--AlikedExtraction.n16rot_engine_path", aliked_n16rot_engine_path,
+        "--AlikedExtraction.n32_engine_path", aliked_n32_engine_path,
         "--LomaExtraction.max_num_features", str(max_feature_num),
         "--LomaExtraction.min_score", str(loma_extractor_min_score),
         "--LomaExtraction.use_bf16", str(loma_extractor_use_bf16),
@@ -81,7 +91,13 @@ def get_feature_extractor_cmd(colmap_command: str,
         "--LomaExtraction.detector_model_path", loma_detector_model_path,
         "--LomaExtraction.descriptor_model_path", loma_descriptor_model_path,
         "--LomaExtraction.descriptor_model_path_bf16", loma_descriptor_model_path_bf16,
-        "--LomaExtraction.descriptor_b128_model_path", loma_descriptor_b128_model_path
+        "--LomaExtraction.descriptor_b128_model_path", loma_descriptor_b128_model_path,
+        "--LomaExtraction.detector_engine_path", loma_detector_engine_path,
+        "--LomaExtraction.descriptor_engine_path", loma_descriptor_engine_path,
+        "--LomaExtraction.descriptor_b128_engine_path", loma_descriptor_b128_engine_path,
+        "--FeatureExtraction.flexglue_dense_dir", flexglue_descriptor_dir_path,
+        "--FeatureExtraction.flexglue_dense_engine_path", flexglue_descriptor_engine_path,
+        "--FeatureExtraction.flexglue_dense_model_path", flexglue_descriptor_onnx_path,        
     ]
 
     return feat_extraction_cmd

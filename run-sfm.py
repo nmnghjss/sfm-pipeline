@@ -5,9 +5,6 @@ from argparse import ArgumentParser
 import shutil
 import time
 from datetime import datetime
-import cv2
-import numpy as np
-from PIL import Image
 from sfm.mapper_cmd import (
     get_ba_cmd,
     get_incremental_mapper_cmd,
@@ -21,7 +18,6 @@ from sfm.mapper_cmd import (
 )
 from utils.record_param import record_args
 from utils.utils import (
-    delete_directory,
     run_subprocess,
     check_operating_system,
     count_images_in_dir_recursive,
@@ -30,6 +26,7 @@ from utils.utils import (
     get_subfolders,
     clear_folder,
     move_files,
+    gpu_architecture,
 )
 from sfm.database import (
     ReadColmapDatabase,
@@ -39,6 +36,11 @@ from sfm.database import (
     sample_calibration_image_list,
 )
 from utils.visualization import visualize_image_pairs, draw_keypoints_on_image
+from utils.image_utils import (
+    create_image_masks,
+    create_mask_for_image,
+    update_cameras_for_center_crop,
+)
 from lidar_tools.calibration_utils import build_prior_cameras_from_calibration
 
 from sfm.match_utils import compute_matched_image_pairs_by_pose_prior
@@ -56,14 +58,54 @@ from sfm.match_cmd import (
     get_vocab_tree_retriever_cmd
 )
 from sfm.read_write_model import (
-    read_cameras_binary,
     read_images_binary,
-    write_cameras_binary,
-    write_cameras_text,
     read_model,
 )
 from script.convert_colmap_to_json import convert_colmap_to_prior_json
 from script.crop_images import crop_images_inplace
+
+# ======================================================================
+ALL_FEATURES = [
+    "SIFT",
+    "ALIKED_N16ROT",
+    "ALIKED_N32",
+    "LOMA_B",
+    "LOMA_B128",
+]
+
+ENABLED_FEATURES = [
+    "SIFT",
+    "ALIKED_N16ROT",
+    "LOMA_B128",
+]
+
+ALL_MATCHERS = [
+    "FLEXGLUE",
+    "SIFT_BRUTEFORCE",
+    "ALIKED_BRUTEFORCE",
+    "LOMA_BRUTEFORCE",
+    "SIFT_LIGHTGLUE",
+    "ALIKED_LIGHTGLUE",
+    "LOMA_B",
+    "LOMA_B128",
+    "LOMA_R",
+    "LOMA_L",
+    "LOMA_G",
+]
+
+ENABLED_MATCHERS = [
+    "FLEXGLUE",
+    "SIFT_BRUTEFORCE",
+    "ALIKED_LIGHTGLUE",
+    "LOMA_B128",
+]
+
+ALIKED_ENGINE_SUPPORTED_ARCHITECTURES = ["sm_75", "sm_86", "sm_89"]
+LIGHTGLUE_ENGINE_SUPPORTED_ARCHITECTURES = ["sm_75", "sm_86", "sm_89", "sm_120"]
+LOMA_EXTRACTOR_ENGINE_SUPPORTED_ARCHITECTURES = ["sm_75", "sm_86", "sm_89", "sm_120"]
+LOMA_MATCHER_ENGINE_SUPPORTED_ARCHITECTURES = ["sm_86", "sm_89", "sm_120"]
+FLEXGLUE_ENGINE_SUPPORTED_ARCHITECTURES = ["sm_75", "sm_86", "sm_89", "sm_120"]
+
 #  ========================== Argument parser ==========================
 parser = ArgumentParser("Colmap converter")
 parser.add_argument("--no_gpu", action='store_true')
@@ -71,6 +113,7 @@ parser.add_argument("--ba_local_backend", default="CERES", type=str, choices=["C
 parser.add_argument("--ba_global_backend", default="CERES", type=str, choices=["CERES", "CASPAR"], help="Global BA backend (e.g., Ceres, g2o)")
 parser.add_argument("--source_path", "-s", default="E:\\debug", type=str)
 parser.add_argument("--image_dir", "-id", default="input", type=str, help="Path to the directory containing images")
+parser.add_argument("--dense_feature_cache_dir", "-dfcd", default="flexglue_dense_features", type=str, help="Path to the directory for caching FlexGlue dense features")
 parser.add_argument("--pos_file", "-pf", default="", type=str, help="Path to gps or cartesian pose file (if available)")
 parser.add_argument("--output_path", "-o", default="", type=str)
 parser.add_argument("--camera", default="OPENCV", type=str)
@@ -85,25 +128,39 @@ parser.add_argument("--init_camera", action="store_true")
 parser.add_argument("--single_camera", "-sc",default="0", type=str)
 parser.add_argument("--single_fold", "-sf", default="1", type=str)
 parser.add_argument("--single_image", "-si",default="0", type=str)
-parser.add_argument("--feature_type", "-ft", type=str, default="ALIKED_N16ROT", choices=["SIFT", "ALIKED_N16ROT", "ALIKED_N32", "LOMA_B", "LOMA_B128"], help="Feature type for COLMAP feature extraction (e.g., SIFT, ALIKED_N16ROT, ALIKED_N32)")
+parser.add_argument("--feature_type", "-ft", type=str, default="LOMA_B128", choices=ENABLED_FEATURES, help="Feature type for COLMAP feature extraction (e.g., SIFT, ALIKED_N16ROT, ALIKED_N32)")
 parser.add_argument("--max_image_size", type=int, default=-1, help="maximum image size used to extract feature")
 parser.add_argument("--match_strategy", "-ms", type=str, default="vocab_tree", choices=["exhaustive", "sequential", "vocab_tree", "spatial", "by_pose_prior", "threshold", "sequential_custom", "custom"], help="Matching strategy to use")
-parser.add_argument("--match_alg", "-ma", type=str, default="ALIKED_LIGHTGLUE", choices=["SIFT_BRUTEFORCE", "ALIKED_BRUTEFORCE", "LOMA_BRUTEFORCE", "SIFT_LIGHTGLUE", "ALIKED_LIGHTGLUE", "LOMA_B", "LOMA_B128", "LOMA_R", "LOMA_L", "LOMA_G"], help="Matching type for COLMAP (e.g., ALIKED_LIGHTGLUE, ALIKED_N32)")
+parser.add_argument("--match_alg", "-ma", type=str, default="FLEXGLUE", choices=ENABLED_MATCHERS, help="Matching type for COLMAP (e.g., ALIKED_LIGHTGLUE, ALIKED_N32)")
 parser.add_argument("--vocab_feature_num", type=int, default=0, help="vocab tree retrial feature num")
-parser.add_argument("--mapper", default="acc", type=str, choices=["incremental", "acc", "global", "hierarchical", "hierarchical_acc", "pos_prior", "pose_prior_global", "pose_prior_incremental"], help="Algorithm for matching and mapping: colmap / acc / global / hierarchical / hierarchical_acc / pose_prior")
-parser.add_argument("--max_feature_num", "-mfn", default=2048, type=int, help="Maximum number of features to extract per image")
+parser.add_argument("--mapper", default="global", type=str, choices=["incremental", "acc", "global", "hierarchical", "hierarchical_acc", "pos_prior", "pose_prior_global", "pose_prior_incremental"], help="Algorithm for matching and mapping: colmap / acc / global / hierarchical / hierarchical_acc / pose_prior")
+parser.add_argument("--max_feature_num", "-mfn", default=2048, type=int, choices=[2048, 3840, 8192], help="Maximum number of features to extract per image")
 parser.add_argument("--anms_selected_num", "-asn", default=-1, type=int, help="Maximum number of features to retain per image after final selection")
 parser.add_argument("--cell_num", "-cn", default=-1, type=int, help="Number of cells for ANMS feature selection")
 parser.add_argument("--per_cell_num", "-pcn", default=-1, type=int, help="Number of features to retain per cell for ANMS feature selection")
 parser.add_argument("--sift_peak_threshold", "-spt", default=0.01, type=float, help="SIFT peak threshold for feature extraction")
 parser.add_argument("--sift_first_octave", "-sfo", default=0, type=int, help="SIFT first octave for feature extraction")
-parser.add_argument("--sift_match_max_distance", "-smmd", default=0.7, type=float, help="SIFT match max distance for feature matching")
+parser.add_argument("--sift_match_max_distance", "-smmd", default=0.6, type=float, help="SIFT match max distance for feature matching")
 parser.add_argument("--sift_match_max_ratio", "-smmr", default=0.6, type=float, help="SIFT match max ratio for feature matching")
+parser.add_argument("--aliked_lightglue_min_score", type=float, default=0.5, help="Minimum score threshold for ALIKED_LIGHTGLUE feature matching")
 parser.add_argument("--loma_extractor_min_score", type=float, default=0.0, help="Minimum score threshold for LOMA feature extraction")
 parser.add_argument("--loma_extractor_use_bf16", type=int, default=0, help="Whether to use BF16 for LOMA feature extraction")
 parser.add_argument("--loma_extractor_use_fast_resize", type=int, default=0, help="Whether to use fast resize for LOMA feature extraction")
-parser.add_argument("--loma_match_min_score", type=float, default=0.1, help="Minimum score threshold for LOMA feature matching")
+parser.add_argument("--loma_match_min_score", type=float, default=0.8, help="Minimum score threshold for LOMA feature matching")
 parser.add_argument("--loma_match_use_bf16", type=int, default=0, help="Whether to use BF16 for LOMA feature matching")
+parser.add_argument("--flexglue_filter_threshold", type=float, default=0.5, help="FlexGlue matching filter threshold")
+parser.add_argument("--flexglue_max_distance_px", type=float, default=3.0, help="FlexGlue maximum match distance in pixels")
+parser.add_argument("--flexglue_min_covisibility", type=float, default=0.5, help="FlexGlue minimum covisibility for track expansion")
+parser.add_argument("--flexglue_early_stop_decay", type=float, default=0.5, help="FlexGlue early stop decay factor")
+parser.add_argument("--flexglue_feature_cache_size", type=int, default=256, help="FlexGlue feature cache size")
+parser.add_argument("--flexglue_descriptor_input_size", type=int, default=384, choices=[256, 384, 512], help="Input size for FlexGlue descriptors")
+parser.add_argument("--flexglue_descriptor_model_path", type=str, default="", help="FlexGlue descriptor model path (url;filename;sha256)")
+parser.add_argument("--flexglue_descriptor_dir_path", type=str, default="flexglue_descriptors", help="Directory to save pre-computed flexglue descriptors")
+parser.add_argument("--flexglue_matcher_model_path", type=str, default="", help="FlexGlue matcher model path (url;filename;sha256)")
+parser.add_argument("--flexglue_matcher_model_path_fp16", type=str, default="", help="FlexGlue fp16 matcher model path (url;filename;sha256)")
+parser.add_argument("--flexglue_use_fp16", type=int, default=1, help="Whether FlexGlue runs matching with the fp16 matcher model")
+parser.add_argument("--flexglue_num_workers_per_gpu", type=int, default=4, help="Number of FlexGlue workers per GPU")
+parser.add_argument("--flexglue_num_inferences_per_gpu", type=int, default=2, help="Number of concurrent FlexGlue inferences per GPU")
 parser.add_argument("--min_num_inliers", type=int, default=15, help="Minimum number of inliers for a valid match")
 parser.add_argument("--min_inlier_ratio", type=float, default=0.1, help="Minimum inlier ratio for a valid match")
 parser.add_argument("--sequential_overlap", "-so", type=int, default=15, help="Number of neighboring images to match on each side for sequential matching")
@@ -138,7 +195,7 @@ parser.add_argument("--external_feature", "-ef", action="store_true", help="Whet
 parser.add_argument("--external_match", "-em", action="store_true", help="Whether to use external feature matcher instead of COLMAP's built-in methods")
 parser.add_argument("--single_view_calibrate", action="store_true", help="Calibrate camera intrinsics with COLMAP single_view_calibrator after feature extraction")
 parser.add_argument("--farest_image_distance", "-fid", type=float, default=400.0, help="Maximum distance between images for spatial matching")
-parser.add_argument("--max_matches_per_image", "-mpi", type=int, default=100,
+parser.add_argument("--max_matches_per_image", "-mpi", type=int, default=50,
                     help="Max number of similar images to match per image (for nearest_k/quick strategies)")
 parser.add_argument("--min_matches_per_image", "-mni", type=int, default=0,
                     help="Minimum number of similar images to match per image (for nearest_k/quick strategies)")
@@ -182,148 +239,6 @@ def resource_path() -> str:
         base_path = os.path.dirname(os.path.abspath(__file__))
     return base_path
 
-
-def create_image_masks(
-    images_dir: str,
-    image_paths: list,
-    mask_dir: str,
-    corner_width: float,
-    corner_height: float,
-    center_width: float,
-    center_height: float,
-) -> str:
-    """Create binary masks while preserving the input image relative paths."""
-    mask_sizes = (corner_width, corner_height, center_width, center_height)
-    if any(value < 0 or value > 1 for value in mask_sizes):
-        raise ValueError("Mask dimension ratios must be between 0 and 1")
-
-    for image_path in image_paths:
-        try:
-            with Image.open(image_path) as image:
-                image_width, image_height = image.size
-        except (OSError, ValueError) as error:
-            raise ValueError(f"Failed to read image header for mask creation: {image_path}") from error
-
-        corner_w = int(round(corner_width * image_width))
-        corner_h = int(round(corner_height * image_height))
-        center_w = int(round(center_width * image_width))
-        center_h = int(round(center_height * image_height))
-
-        mask = np.full((image_height, image_width), 255, dtype=np.uint8)
-
-        # Mask the four corner rectangles.
-        mask[:corner_h, :corner_w] = 0
-        mask[:corner_h, image_width - corner_w:] = 0
-        mask[image_height - corner_h:, :corner_w] = 0
-        mask[image_height - corner_h:, image_width - corner_w:] = 0
-
-        # Mask the centered rectangle.
-        center_x0 = max((image_width - center_w) // 2, 0)
-        center_y0 = max((image_height - center_h) // 2, 0)
-        mask[center_y0:center_y0 + center_h, center_x0:center_x0 + center_w] = 0
-
-        relative_path = os.path.relpath(image_path, images_dir)
-        mask_path = os.path.join(mask_dir, relative_path + ".png")
-        os.makedirs(os.path.dirname(mask_path), exist_ok=True)
-        print(f"Creating mask for {image_path} -> {mask_path}")
-
-        # Store the lossless mask as <original filename>.png.
-        encoded_mask = cv2.imencode(".png", mask)[1]
-        encoded_mask.tofile(mask_path)
-
-    return mask_dir
-
-
-def create_mask_for_image(
-    image_path: str,
-    mask_path: str,
-    corner_width: float,
-    corner_height: float,
-    center_width: float,
-    center_height: float,
-) -> str:
-    """Create one binary mask with the same dimensions as an input image."""
-    try:
-        with Image.open(image_path) as image:
-            image_width, image_height = image.size
-    except (OSError, ValueError) as error:
-        raise ValueError(f"Failed to read image header for mask creation: {image_path}") from error
-
-    mask_sizes = (corner_width, corner_height, center_width, center_height)
-    if any(value < 0 or value > 1 for value in mask_sizes):
-        raise ValueError("Mask dimension ratios must be between 0 and 1")
-
-    corner_w = int(round(corner_width * image_width))
-    corner_h = int(round(corner_height * image_height))
-    center_w = int(round(center_width * image_width))
-    center_h = int(round(center_height * image_height))
-    mask = np.full((image_height, image_width), 255, dtype=np.uint8)
-    mask[:corner_h, :corner_w] = 0
-    mask[:corner_h, image_width - corner_w:] = 0
-    mask[image_height - corner_h:, :corner_w] = 0
-    mask[image_height - corner_h:, image_width - corner_w:] = 0
-
-    center_x0 = max((image_width - center_w) // 2, 0)
-    center_y0 = max((image_height - center_h) // 2, 0)
-    mask[center_y0:center_y0 + center_h, center_x0:center_x0 + center_w] = 0
-
-    os.makedirs(os.path.dirname(mask_path), exist_ok=True)
-    encoded_mask = cv2.imencode(".png", mask)[1]
-    encoded_mask.tofile(mask_path)
-    return mask_path
-
-
-def update_cameras_for_center_crop(cameras_bin_path, crop_width, crop_height, logger):
-    """Update COLMAP intrinsics after a centered image crop."""
-    cameras = read_cameras_binary(cameras_bin_path)
-    updated_cameras = {}
-
-    principal_point_indices = {
-        "SIMPLE_PINHOLE": (1, 2),
-        "PINHOLE": (2, 3),
-        "SIMPLE_RADIAL": (1, 2),
-        "RADIAL": (1, 2),
-        "OPENCV": (2, 3),
-        "OPENCV_FISHEYE": (2, 3),
-        "FULL_OPENCV": (2, 3),
-        "FOV": (2, 3),
-        "SIMPLE_RADIAL_FISHEYE": (1, 2),
-        "RADIAL_FISHEYE": (1, 2),
-        "THIN_PRISM_FISHEYE": (2, 3),
-    }
-
-    for camera_id, camera in cameras.items():
-        new_width = min(int(crop_width), camera.width)
-        new_height = min(int(crop_height), camera.height)
-
-        params = np.array(camera.params, dtype=np.float64, copy=True)
-        try:
-            cx_index, cy_index = principal_point_indices[camera.model]
-            params[cx_index] = new_width / 2
-            params[cy_index] = new_height / 2
-        except KeyError:
-            raise ValueError(f"Unsupported COLMAP camera model: {camera.model}")
-
-        updated_camera = camera._replace(
-            width=new_width,
-            height=new_height,
-            params=params,
-        )
-        updated_cameras[camera_id] = updated_camera
-        logger.info(
-            f"Camera {camera_id} ({camera.model}): "
-            f"size {camera.width}x{camera.height} -> {new_width}x{new_height}, "
-            f"principal point ({camera.params[cx_index]:.3f}, "
-            f"{camera.params[cy_index]:.3f}) -> "
-            f"({params[cx_index]:.3f}, {params[cy_index]:.3f})"
-        )
-
-    write_cameras_binary(updated_cameras, cameras_bin_path)
-    cameras_txt_path = os.path.splitext(cameras_bin_path)[0] + ".txt"
-    if os.path.isfile(cameras_txt_path):
-        write_cameras_text(updated_cameras, cameras_txt_path)
-
-    return updated_cameras
 
 # ============================ Logging setup ===============================
 log_level = args.log_level
@@ -370,15 +285,23 @@ min_num_inliers = args.min_num_inliers
 min_inlier_ratio = args.min_inlier_ratio
 
 feature_match_type = args.match_alg
-if args.feature_type.startswith("ALIKED"):
+max_feature_num_for_match = args.max_feature_num
+if args.feature_type != "SIFT":
     args.track_min_num_views_per_track = 3
+    if args.max_feature_num > 3840:
+        args.max_feature_num = 3840
+        args.flexglue_descriptor_input_size = 512
+else:
+    max_feature_num_for_match *= 4
 
 if args.match_strategy == "threshold":
     args.min_matches_per_image = 10
     # args.max_matches_per_image = 50
 
+args.flexglue_max_distance_px = 3.0 * args.flexglue_descriptor_input_size / 512
 # ===================== Paths and executables ============================================
 os_type = check_operating_system()
+gpu_arch = gpu_architecture()
 current_path = resource_path()
 print(f"Detected operating system: {os_type}")
 if os_type == 'Windows':
@@ -386,44 +309,91 @@ if os_type == 'Windows':
     # colmap_path = os.path.join(current_path, "Release-colmap-ch/colmap.exe")
     # colmap_path = "D:\\Codes\\Study\\colmap\\build\\src\\colmap\\exe\\Release\\colmap.exe"
     # colmap_path = "D:\\Programs\\colmap-x64-windows-cuda-4.2.1\\bin\\colmap.exe"
-    # colmap_path = "D:\\Programs\\colmap-x64-windows-cuda-260826-dev_wl\\colmap.exe"
-    colmap_path = os.path.join(current_path, "Release-colmap-dev-4.3.0-wl-20261016/colmap.exe")
+    colmap_path = "D:\\Programs\\Release-colmap-dev-4.3.0-wl-20261120\\colmap.exe"
+    # colmap_path = os.path.join(current_path, "Release-main_261119/colmap.exe")
+    # colmap_path = os.path.join(current_path, "Release-colmap-dev-4.3.0-wl-20261016/colmap.exe")
+    # colmap_path = os.path.join(current_path, "Release-colmap-dev-4.3.0-wl-20261120/colmap.exe")
     
 else:
     colmap_path = "colmap"
 
 colmap_command = args.colmap_executable if args.colmap_executable else colmap_path
 
-anycalib_gen_path = os.path.join(current_path, "checkpoints/colmap_dep/anycalib_gen_v1.0.0_322x322.onnx")
-bruteforce_match_path = os.path.join(current_path, "checkpoints/colmap_dep/bruteforce-matcher.onnx")
-sift_lightglue_match_path = os.path.join(current_path, "checkpoints/colmap_dep/sift-lightglue.onnx")
-aliked_lightglue_match_path = os.path.join(current_path, "checkpoints/colmap_dep/aliked-lightglue.onnx")
-aliked_n16rot_path = os.path.join(current_path, "checkpoints/colmap_dep/aliked-n16rot.onnx")
-aliked_n32_path = os.path.join(current_path, "checkpoints/colmap_dep/aliked-n32.onnx")
-loma_detector_model_path = os.path.join(current_path, "checkpoints/colmap_dep/loma/loma_detector.onnx")
-loma_descriptor_model_path = os.path.join(current_path, "checkpoints/colmap_dep/loma/loma_descriptor_dedode_g.onnx")
-loma_descriptor_model_path_bf16 = os.path.join(current_path, "checkpoints/colmap_dep/loma/loma_descriptor_dedode_g_bf16.onnx")
-loma_descriptor_b128_model_path = os.path.join(current_path, "checkpoints/colmap_dep/loma/loma_descriptor_dedode_b.onnx")
-loma_match_b_model_path = os.path.join(current_path, "checkpoints/colmap_dep/loma/loma_matcher_B.onnx")
-loma_match_b_model_path_bf16 = os.path.join(current_path, "checkpoints/colmap_dep/loma/loma_matcher_B_bf16.onnx")
-loma_match_b128_model_path = os.path.join(current_path, "checkpoints/colmap_dep/loma/loma_matcher_B128.onnx")
-loma_match_b128_model_path_bf16 = os.path.join(current_path, "checkpoints/colmap_dep/loma/loma_matcher_B128_bf16.onnx")
-loma_match_r_model_path = os.path.join(current_path, "checkpoints/colmap_dep/loma/loma_matcher_R.onnx")
-loma_match_r_model_path_bf16 = os.path.join(current_path, "checkpoints/colmap_dep/loma/loma_matcher_R_bf16.onnx")
-loma_match_l_model_path = os.path.join(current_path, "checkpoints/colmap_dep/loma/loma_matcher_L.onnx")
-loma_match_l_model_path_bf16 = os.path.join(current_path, "checkpoints/colmap_dep/loma/loma_matcher_L_bf16.onnx")
-loma_match_g_model_path = os.path.join(current_path, "checkpoints/colmap_dep/loma/loma_matcher_G.onnx")
-loma_match_g_model_path_bf16 = os.path.join(current_path, "checkpoints/colmap_dep/loma/loma_matcher_G_bf16.onnx")
+anycalib_gen_path = os.path.join(current_path, "models/anycalib_gen_v1.0.0_322x322.onnx")
+bruteforce_match_path = os.path.join(current_path, "models/bruteforce-matcher.onnx")
+
+aliked_n16rot_path = os.path.join(current_path, "models/Aliked/aliked-n16rot.onnx")
+aliked_n32_path = os.path.join(current_path, "models/Aliked/aliked-n32.onnx")
+aliked_n32_tensorrt_engine_path = ""
+
+if gpu_arch in ALIKED_ENGINE_SUPPORTED_ARCHITECTURES:
+    aliked_n16rot_tensorrt_engine_path = os.path.join(current_path, f"models/Aliked/{gpu_arch}/aliked-n16rot_k{args.max_feature_num}_fp32.engine")
+    # aliked_n16rot_tensorrt_engine_path = os.path.join(current_path, "checkpoints/Aliked/aliked-n16rot_k2048_fp32.engine")
+else:
+    aliked_n16rot_tensorrt_engine_path = ""
+
+sift_lightglue_match_path = os.path.join(current_path, "models/LightGlue/sift-lightglue.onnx")
+aliked_lightglue_match_path = os.path.join(current_path, "models/LightGlue/aliked-lightglue.onnx")
+if gpu_arch in LIGHTGLUE_ENGINE_SUPPORTED_ARCHITECTURES:
+    aliked_lightglue_tensorrt_engine_path = os.path.join(current_path, f"models/LightGlue/{gpu_arch}/aliked_lightglue_k{args.max_feature_num}_fp16.engine")
+else:
+    aliked_lightglue_tensorrt_engine_path = ""
+
+loma_detector_model_path = os.path.join(current_path, "models/Loma/loma_detector.onnx")
+loma_descriptor_model_path = os.path.join(current_path, "models/Loma/loma_descriptor_dedode_g.onnx")
+loma_descriptor_model_path_bf16 = os.path.join(current_path, "models/Loma/loma_descriptor_dedode_g_bf16.onnx")
+loma_descriptor_b128_model_path = os.path.join(current_path, "models/Loma/loma_descriptor_dedode_b.onnx")
+if gpu_arch in LOMA_EXTRACTOR_ENGINE_SUPPORTED_ARCHITECTURES:
+    loma_detector_engine_path = os.path.join(current_path, f"models/Loma/{gpu_arch}/loma_detector_k{args.max_feature_num}_fp32.engine")
+    loma_descriptor_b128_engine_path = os.path.join(current_path, f"models/Loma/{gpu_arch}/loma_descriptor_b_fp16.engine")
+else:
+    loma_detector_engine_path = ""
+    loma_descriptor_b128_engine_path = ""
+loma_descriptor_engine_path = ""
+
+loma_match_b_model_path = os.path.join(current_path, "models/Loma/loma_matcher_B.onnx")
+loma_match_b_model_path_bf16 = os.path.join(current_path, "models/Loma/loma_matcher_B_bf16.onnx")
+loma_match_b128_model_path = os.path.join(current_path, "models/Loma/loma_matcher_B128.onnx")
+loma_match_b128_model_path_bf16 = os.path.join(current_path, "models/Loma/loma_matcher_B128_bf16.onnx")
+loma_match_r_model_path = os.path.join(current_path, "models/Loma/loma_matcher_R.onnx")
+loma_match_r_model_path_bf16 = os.path.join(current_path, "models/Loma/loma_matcher_R_bf16.onnx")
+loma_match_l_model_path = os.path.join(current_path, "models/Loma/loma_matcher_L.onnx")
+loma_match_l_model_path_bf16 = os.path.join(current_path, "models/Loma/loma_matcher_L_bf16.onnx")
+loma_match_g_model_path = os.path.join(current_path, "models/Loma/loma_matcher_G.onnx")
+loma_match_g_model_path_bf16 = os.path.join(current_path, "models/Loma/loma_matcher_G_bf16.onnx")
+
+loma_match_b_engine_path = ""
+loma_match_b128_engine_path = ""
+loma_match_r_engine_path = ""
+loma_match_l_engine_path = ""
+loma_match_g_engine_path = ""
+if gpu_arch in LOMA_MATCHER_ENGINE_SUPPORTED_ARCHITECTURES:
+    loma_match_b128_engine_path = os.path.join(current_path, f"models/Loma/{gpu_arch}/loma_matcher_B128_fp16.engine")
+
 loma_match_brute_force_min_cossim = 0.85
 loma_match_brute_force_max_ratio = 1
 loma_match_brute_force_cross_check = 1
 loma_match_brute_force_model_path = bruteforce_match_path
 
-vocab_sift_path = os.path.join(current_path, "checkpoints/colmap_dep/vocab_tree_faiss_flickr100K_words256K.bin")
-vocab_aliked_n16rot_path = os.path.join(current_path, "checkpoints/colmap_dep/vocab_tree_faiss_flickr100K_words64K_aliked_n16rot.bin")
-vocab_aliked_n32_path = os.path.join(current_path, "checkpoints/colmap_dep/vocab_tree_faiss_flickr100K_words64K_aliked_n32.bin")
-vocab_loma_b_path = os.path.join(current_path, "checkpoints/colmap_dep/loma/vocab_tree_loma_b_flickr100k.bin")
-vocab_loma_b128_path = os.path.join(current_path, "checkpoints/colmap_dep/loma/vocab_tree_loma_b128_flickr100k.bin")
+flexglue_matcher_early_stop_model_path = os.path.join(current_path, f"models/FlexGlue/{args.flexglue_descriptor_input_size}x{args.flexglue_descriptor_input_size}/flexglue_matcher_early_stop.onnx")
+flexglue_matcher_early_stop_model_path_fp16 = os.path.join(current_path, f"models/FlexGlue/{args.flexglue_descriptor_input_size}x{args.flexglue_descriptor_input_size}/flexglue_matcher_early_stop_fp16.onnx")
+flexglue_descriptor_model_path = os.path.join(current_path, f"models/FlexGlue/{args.flexglue_descriptor_input_size}x{args.flexglue_descriptor_input_size}/flexglue_descriptor.onnx")
+flexglue_matcher_model_path = flexglue_matcher_early_stop_model_path_fp16
+flexglue_matcher_model_path_fp16 = flexglue_matcher_early_stop_model_path_fp16
+
+if gpu_arch in FLEXGLUE_ENGINE_SUPPORTED_ARCHITECTURES:
+    flexglue_matcher_engine_path = os.path.join(current_path, f"models/FlexGlue/{args.flexglue_descriptor_input_size}x{args.flexglue_descriptor_input_size}/{gpu_arch}/flexglue_matcher_plain_fp16.engine")
+    flexglue_descriptor_engine_path = os.path.join(current_path, f"models/FlexGlue/{args.flexglue_descriptor_input_size}x{args.flexglue_descriptor_input_size}/{gpu_arch}/flexglue_descriptor_fp16.engine")
+    # flexglue_matcher_engine_path = os.path.join(current_path, f"checkpoints/FlexGlue/{args.flexglue_descriptor_input_size}x{args.flexglue_descriptor_input_size}/engines/flexglue_matcher_plain_k{args.max_feature_num}_fp16.engine")
+else:
+    flexglue_matcher_engine_path = ""
+    flexglue_descriptor_engine_path = ""
+
+vocab_sift_path = os.path.join(current_path, "models/vocab_tree_faiss_flickr100K_words256K.bin")
+vocab_aliked_n16rot_path = os.path.join(current_path, "models/vocab_tree_faiss_flickr100K_words64K_aliked_n16rot.bin")
+vocab_aliked_n32_path = os.path.join(current_path, "models/vocab_tree_faiss_flickr100K_words64K_aliked_n32.bin")
+vocab_loma_b_path = os.path.join(current_path, "models/vocab_tree_loma_b_flickr100k.bin")
+vocab_loma_b128_path = os.path.join(current_path, "models/vocab_tree_loma_b128_flickr100k.bin")
 
 if args.feature_type == "SIFT":
     vocab_path = vocab_sift_path
@@ -464,9 +434,16 @@ images_full_path = sorted(images_full_path)
 images_list_path_file = ""
 logger.info(f"Found {len(images_full_path)} images")
 
+if args.match_alg == "FLEXGLUE":
+    flexglue_descriptor_dir_path = os.path.join(output_path, args.flexglue_descriptor_dir_path)
+    os.makedirs(flexglue_descriptor_dir_path, exist_ok=True)
+else:
+    flexglue_descriptor_dir_path = ""
+
 ## ============= Set max matched image pairs per image for matching ===========
 args.max_matches_per_image = min(args.max_matches_per_image, max(20, input_img_num // 5))
 logger.info(f"Setting max_matches_per_image to {args.max_matches_per_image}")
+
 # ======================== GPU setup ==========================================
 use_gpu = 0 if args.no_gpu else 1
 
@@ -692,10 +669,18 @@ else:
         sift_first_octave=args.sift_first_octave,
         aliked_n16rot_path=aliked_n16rot_path,
         aliked_n32_path=aliked_n32_path,
+        aliked_n16rot_engine_path=aliked_n16rot_tensorrt_engine_path,
+        aliked_n32_engine_path=aliked_n32_tensorrt_engine_path,
         loma_detector_model_path=loma_detector_model_path,
         loma_descriptor_model_path=loma_descriptor_model_path,
         loma_descriptor_model_path_bf16=loma_descriptor_model_path_bf16,
-        loma_descriptor_b128_model_path=loma_descriptor_b128_model_path)
+        loma_descriptor_b128_model_path=loma_descriptor_b128_model_path,
+        loma_detector_engine_path=loma_detector_engine_path,
+        loma_descriptor_engine_path=loma_descriptor_engine_path,
+        loma_descriptor_b128_engine_path=loma_descriptor_b128_engine_path,
+        flexglue_descriptor_dir_path=flexglue_descriptor_dir_path,
+        flexglue_descriptor_engine_path=flexglue_descriptor_engine_path,
+        flexglue_descriptor_onnx_path=flexglue_descriptor_model_path)
 
     logger.info("Starting feature extraction with COLMAP ...")
     t0 = time.time()
@@ -761,6 +746,7 @@ if args.pos_file:
 # ]
 # run_subprocess(config_rig_cmd, logger, monitor_memory=args.monitor_memory, peak_memory=peak_memory)
 # input("Press Enter to continue with feature matching and mapping...")
+
 # ========================= Visualize keypoints (optional) =========================
 if args.visualize_keypoints:
     logger.info("Visualizing all keypoints on images...")
@@ -782,7 +768,6 @@ if args.visualize_keypoints:
             draw_keypoints_on_image(img_path, kpts, kp_vis_output_path, max_points=5000, radius=20)
             logger.info(f"  Visualized {len(kpts)} keypoints on {img_name}")
         logger.info(f"Keypoint visualization saved to: {vis_kpts_dir}")
-
 
 # ========================= Feature matching =========================
 logger.info("Starting feature matching...")
@@ -845,7 +830,7 @@ if image_features is not None and (args.external_match or args.match_strategy ==
         matched_images_pairs_path=matched_images_pairs_path,
         feature_match_type = feature_match_type, 
         use_gpu = use_gpu,
-        max_feature_num = args.max_feature_num,
+        max_feature_num_for_match = max_feature_num_for_match,
         min_num_inliers = min_num_inliers,
         min_inlier_ratio = min_inlier_ratio,
         two_view_geometry_max_error = args.two_view_geometry_max_error,                             
@@ -865,7 +850,7 @@ else:
             database_path=database_path,
             feature_match_type=feature_match_type,
             use_gpu=use_gpu,
-            max_feature_num=args.max_feature_num*4,
+            max_feature_num_for_match=max_feature_num_for_match,
             min_num_inliers=min_num_inliers,
             min_inlier_ratio=min_inlier_ratio,
             sift_match_max_distance=args.sift_match_max_distance,
@@ -896,7 +881,7 @@ else:
             matched_images_pairs_path=matched_images_pairs_path,
             feature_match_type=feature_match_type,
             use_gpu=use_gpu,
-            max_feature_num=args.max_feature_num * 4,
+            max_feature_num_for_match=max_feature_num_for_match,
             sift_lightglue_match_path=sift_lightglue_match_path,
             bruteforce_match_path=bruteforce_match_path,
             aliked_lightglue_match_path=aliked_lightglue_match_path,
@@ -937,7 +922,7 @@ else:
             matched_images_pairs_path=matched_images_pairs_path,
             feature_match_type=feature_match_type,
             use_gpu=use_gpu,
-            max_feature_num=args.max_feature_num,
+            max_feature_num_for_match=max_feature_num_for_match,
             sift_lightglue_match_path=sift_lightglue_match_path,
             bruteforce_match_path=bruteforce_match_path,
             aliked_lightglue_match_path=aliked_lightglue_match_path,
@@ -963,7 +948,7 @@ else:
             database_path=database_path,
             feature_match_type=feature_match_type,
             use_gpu=use_gpu,
-            max_feature_num=args.max_feature_num,
+            max_feature_num_for_match=max_feature_num_for_match,
             min_num_inliers=min_num_inliers,
             min_inlier_ratio=min_inlier_ratio,
             max_distance=args.sift_match_max_distance,
@@ -1001,23 +986,46 @@ else:
             colmap_command=colmap_command,
             log_level=log_level,
             database_path=database_path,
+            image_path=images_dir,
             feature_match_type=feature_match_type,
             use_gpu=use_gpu,
             vocab_path=vocab_path,  
             sift_lightglue_match_path=sift_lightglue_match_path,
             bruteforce_match_path=bruteforce_match_path,
             aliked_lightglue_match_path=aliked_lightglue_match_path,   
+            aliked_lightglue_tensorrt_engine_path=aliked_lightglue_tensorrt_engine_path,
+            aliked_lightglue_min_score=args.aliked_lightglue_min_score,
+            flexglue_filter_threshold=args.flexglue_filter_threshold,
+            flexglue_max_distance_px=args.flexglue_max_distance_px,
+            flexglue_min_covisibility=args.flexglue_min_covisibility,
+            flexglue_early_stop_decay=args.flexglue_early_stop_decay,
+            flexglue_feature_cache_size=args.flexglue_feature_cache_size,
+            flexglue_descriptor_model_path=flexglue_descriptor_model_path,
+            flexglue_descriptor_engine_path=flexglue_descriptor_engine_path,
+            flexglue_matcher_model_path=flexglue_matcher_model_path,
+            flexglue_matcher_model_path_fp16=flexglue_matcher_model_path_fp16,           
+            flexglue_matcher_engine_path=flexglue_matcher_engine_path, 
+            flexglue_descriptor_dir_path=flexglue_descriptor_dir_path,
+            flexglue_use_fp16=args.flexglue_use_fp16,
+            flexglue_num_workers_per_gpu=args.flexglue_num_workers_per_gpu,
+            flexglue_num_inferences_per_gpu=args.flexglue_num_inferences_per_gpu,
+            loma_match_min_score=args.loma_match_min_score,
             b_model_path=loma_match_b_model_path,
             b_model_path_bf16=loma_match_b_model_path_bf16,
+            b_engine_path=loma_match_b_engine_path,
             b128_model_path=loma_match_b128_model_path,
             b128_model_path_bf16=loma_match_b128_model_path_bf16,
+            b128_engine_path=loma_match_b128_engine_path,
             r_model_path=loma_match_r_model_path,
             r_model_path_bf16=loma_match_r_model_path_bf16,
+            r_engine_path=loma_match_r_engine_path,
             l_model_path=loma_match_l_model_path,
             l_model_path_bf16=loma_match_l_model_path_bf16,
+            l_engine_path=loma_match_l_engine_path,
             g_model_path=loma_match_g_model_path,
-            g_model_path_bf16=loma_match_g_model_path_bf16,                            
-            max_feature_num=args.max_feature_num * 4,
+            g_model_path_bf16=loma_match_g_model_path_bf16,  
+            g_engine_path=loma_match_g_engine_path,                          
+            max_feature_num_for_match=max_feature_num_for_match,
             max_matches_per_image=args.max_matches_per_image,
             min_matches_per_image=args.min_matches_per_image,
             min_num_inliers=min_num_inliers,
@@ -1047,7 +1055,7 @@ else:
             l_model_path_bf16=loma_match_l_model_path_bf16,
             g_model_path=loma_match_g_model_path,
             g_model_path_bf16=loma_match_g_model_path_bf16,                           
-            max_feature_num=args.max_feature_num * 4,
+            max_feature_num_for_match=max_feature_num_for_match,
             min_num_inliers=min_num_inliers,
             min_inlier_ratio=min_inlier_ratio,
             sift_match_max_distance=args.sift_match_max_distance,
@@ -1441,7 +1449,7 @@ if args.cropped_width > 0 and args.cropped_height > 0:
     if not os.path.isdir(undistorted_images_path):
         raise FileNotFoundError(f"Undistorted image directory not found: {undistorted_images_path}")
 
-    logger.info(f"Cropping undistorted images to {args.cropped_width}x{args.cropped_height} ...")
+    logger.info(f"Cropping undistorted images to {args.cropped_width}x{args.cropped_height} (symmetric crop, output may be 1 px smaller) ...")
     crop_result = crop_images_inplace(
         input_dir=undistorted_images_path,
         crop_width=args.cropped_width,
@@ -1492,10 +1500,10 @@ sparse_reconstruction_time = feature_extraction_time + feature_matching_time + m
 pair_match_time = feature_matching_time / matched_image_pairs_num if matched_image_pairs_num > 0 else 0
 
 logger.info("Done. Timing statistics:")
-logger.info(f"  Feature extraction: {int(feature_extraction_time // 60)} min {feature_extraction_time % 60:.2f} s")
+logger.info(f"  Feature extraction: {int(feature_extraction_time // 60)} min {feature_extraction_time % 60:.2f} s, per image: {feature_extraction_time * 1000 / input_img_num:.1f} ms")
 logger.info(f"  Feature matching: {int(feature_matching_time // 60)} min {feature_matching_time % 60:.2f} s")
 logger.info(f"  Matched image pairs: {matched_image_pairs_num}")
-logger.info(f"  Average time per image pair: {pair_match_time * 1000:.2f} ms")
+logger.info(f"  Average time per image pair: {pair_match_time * 1000:.1f} ms")
 logger.info(f"  View Grpha Calibrate time: {int(view_graph_calibrate_time // 60)} min {view_graph_calibrate_time % 60:.2f} s")
 logger.info(f"  Triangulation time: {int(triangulate_time // 60)} min {triangulate_time % 60:.2f} s")
 logger.info(f"  Bundle Adjustment time: {int(ba_time // 60)} min {ba_time % 60:.2f} s")

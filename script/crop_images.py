@@ -4,6 +4,9 @@
 用法:
     python crop_images.py -i /path/to/input -o /path/to/output -w 512 -h 512
     python crop_images.py -i input -o output --crop_width 640 --crop_height 480
+
+裁剪以图像中心为基准，左右、上下切除的像素数完全对称；当原图与目标尺寸的
+差值无法被 2 整除时，输出图像会比指定尺寸小 1 像素。
 """
 
 import argparse
@@ -27,19 +30,30 @@ def find_images(root_dir, extensions=None):
     return sorted(images)
 
 
+def compute_center_crop_bounds(width, height, crop_width, crop_height):
+    """计算中心对称裁剪的边界，返回 (left, top, new_width, new_height)。
+
+    左右、上下切除的像素数完全相同；当原图与目标尺寸的差值无法被 2 整除时，
+    输出尺寸会比目标尺寸小 1 像素（原图小于目标尺寸时保持原尺寸不裁剪）。
+    """
+    if crop_width <= 0 or crop_height <= 0:
+        raise ValueError("crop_width and crop_height must be positive integers")
+
+    left = max((width - crop_width + 1) // 2, 0)
+    top = max((height - crop_height + 1) // 2, 0)
+    return left, top, width - 2 * left, height - 2 * top
+
+
 def crop_center(image, crop_width, crop_height):
-    """以图像中心为基准裁取 crop_width x crop_height 区域，越界时自动收拢到图像边界。"""
+    """以图像中心为基准对称裁剪，左右、上下切除的像素数相同。
+
+    输出尺寸可能比 crop_width x crop_height 小 1 像素，裁剪偏移由
+    compute_center_crop_bounds 统一计算。
+    """
     h, w = image.shape[:2]
-
-    # 裁取尺寸不能超过原图
-    cw = min(crop_width, w)
-    ch = min(crop_height, h)
-
-    # 以中心对齐计算左上角坐标（cw/ch 不超过原图，因此必然落在合法范围内）
-    x = (w - cw) // 2
-    y = (h - ch) // 2
-
-    return image[y:y + ch, x:x + cw]
+    left, top, new_width, new_height = compute_center_crop_bounds(
+        w, h, crop_width, crop_height)
+    return image[top:top + new_height, left:left + new_width]
 
 
 def read_image_unicode(image_path):
@@ -68,7 +82,11 @@ def write_image_unicode(image_path, image):
 
 
 def crop_images(input_dir, output_dir, crop_width, crop_height, extensions=None):
-    """Crop all images in ``input_dir`` and write them to ``output_dir``."""
+    """Crop all images in ``input_dir`` and write them to ``output_dir``.
+
+    Cropping is symmetric (equal pixels removed from opposite sides), so an
+    output image may be one pixel smaller than the requested size.
+    """
     input_dir = Path(input_dir)
     output_dir = Path(output_dir)
 
@@ -117,6 +135,9 @@ def crop_images(input_dir, output_dir, crop_width, crop_height, extensions=None)
 def crop_images_inplace(input_dir, crop_width, crop_height, extensions=None,
                         max_workers=None):
     """Crop all images and atomically replace each original file in place.
+
+    Cropping is symmetric (equal pixels removed from opposite sides), so an
+    output image may be one pixel smaller than the requested size.
 
     A temporary file is created beside the original image first.  The original
     is replaced only after OpenCV successfully encodes the cropped image.
