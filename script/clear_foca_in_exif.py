@@ -3,6 +3,7 @@ from pathlib import Path
 
 import piexif
 from PIL import Image
+from argparse import ArgumentParser
 
 
 def to_rational(value):
@@ -69,7 +70,9 @@ def process_folder(folder, focal_length, focal35):
 if __name__ == "__main__":
 
     # 图像目录
-    image_folder = r"E:\M3D_Test_Data\town\input\B\10080427"
+    args_parser = ArgumentParser("arguments")
+    args_parser.add_argument("--image_folder", type=str, help="input dir of images")
+    args = args_parser.parse_args()
 
     # 修改为你的真实焦距(mm)
     focal_length = 0
@@ -77,4 +80,4 @@ if __name__ == "__main__":
     # 修改为35mm等效焦距(mm)
     focal35 = 0
 
-    process_folder(image_folder, focal_length, focal35)
+    process_folder(args.image_folder, focal_length, focal35)

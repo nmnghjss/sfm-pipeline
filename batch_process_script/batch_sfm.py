@@ -102,6 +102,15 @@ def train_3dgs(args: Namespace):
         return [(0, 0.0)], [(0, 0.0)]
 
 
+def train_3dgs_using_exe(exe_path, training_cmd):
+    exit_code = os.system(f"{exe_path} {training_cmd}")
+    if exit_code != 0:
+        logging.error(f"Training 3DGS using executable failed with code {exit_code}. Exiting.")
+        exit(exit_code)
+    else:
+        logging.info("Training 3DGS using executable successful")
+        return 0
+
 def resource_path():
     try:
         base_path = sys._MEIPASS  # 打包后：指向临时解压目录
@@ -462,7 +471,7 @@ if __name__ == '__main__':
             # sfm_command = "python sfm-v7.py --alg acc --max_feature_num 8192  -sms acc "
             # sfm_command = "python sfm-v7.py --alg acc --max_feature_num 8192  -sms sequential "
             # sfm_command = "python sfm-v6.py --alg acc --max_feature_num 2048 -splg --clean "
-            sfm_command = "python sfm-colmap-v4.py --clean"
+            sfm_command = "python run-sfm.py --clean"
             # sfm_command = sfm_pipeline_exe + " --alg acc -sms " + args.sift_match_strategy + " -so " + str(args.sequential_overlap) + " "
             sfm_output_dir = project_dir
             sfm_with_colmap(sfm_command, data_path, sfm_output_dir)   
@@ -484,9 +493,11 @@ if __name__ == '__main__':
         psnr_list = None
         time_list = None
         if "3dgs" in args.pipeline:
-            train_script_path = os.path.join(current_path, "train.py")
+            # train_script_path = os.path.join(current_path, "train.py")
+            train_exe_path = "D:\\Codes\\Work\\LightGlue\\3dgs_4090_261116\\train.exe"
             output_3dgs_path = args.model_path
-            psnr_list, time_list = train_3dgs(args)
+            # psnr_list, time_list = train_3dgs(args)
+            train_3dgs_using_exe(train_exe_path, f"-s {project_dir} -m {output_3dgs_path}")
 
         train_used = time.time() - train_start
         print(f"training 3dgs used time: {train_used:.2f}s")

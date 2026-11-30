@@ -168,7 +168,9 @@ cython_debug/
 .vscode/
 colmap*/
 glomap*/
+models/
 run-sfm-20260306-v7/
 Release*/
 DA3_PoseExport/
 checkpoints/
+3dgs_4090_261116/

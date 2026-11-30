@@ -309,10 +309,10 @@ if os_type == 'Windows':
     # colmap_path = os.path.join(current_path, "Release-colmap-ch/colmap.exe")
     # colmap_path = "D:\\Codes\\Study\\colmap\\build\\src\\colmap\\exe\\Release\\colmap.exe"
     # colmap_path = "D:\\Programs\\colmap-x64-windows-cuda-4.2.1\\bin\\colmap.exe"
-    colmap_path = "D:\\Programs\\Release-colmap-dev-4.3.0-wl-20261120\\colmap.exe"
+    # colmap_path = "D:\\Programs\\Release-colmap-dev-4.3.0-wl-20261120\\colmap.exe"
     # colmap_path = os.path.join(current_path, "Release-main_261119/colmap.exe")
     # colmap_path = os.path.join(current_path, "Release-colmap-dev-4.3.0-wl-20261016/colmap.exe")
-    # colmap_path = os.path.join(current_path, "Release-colmap-dev-4.3.0-wl-20261120/colmap.exe")
+    colmap_path = os.path.join(current_path, "Release-colmap-dev-4.3.0-wl-20261130/colmap.exe")
     
 else:
     colmap_path = "colmap"

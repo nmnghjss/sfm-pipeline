@@ -188,6 +188,44 @@ def check_operating_system():
     return os_type
 
 
+
+def gpu_architecture():
+    """The compute capability of the build GPU, as an engine directory name.
+
+    A TensorRT plan only loads on the SM architecture it was built for, so the
+    engines of a model directory are kept apart by it. `nvidia-smi` reports the
+    capability as `8.9` for an RTX 4090, which CUDA and TensorRT call `sm_89`;
+    `--arch` covers a machine where the query does not work.
+    """
+    command = [
+        "nvidia-smi",
+        "--query-gpu=compute_cap",
+        "--format=csv,noheader",
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True)
+    except FileNotFoundError:
+        result = None
+    values = []
+    if result is not None and result.returncode == 0:
+        values = [line.strip() for line in result.stdout.splitlines()]
+        values = [value for value in values if value]
+    if not values:
+        if result is None:
+            detail = "nvidia-smi not found"
+        else:
+            detail = result.stderr.strip() or "no output"
+        raise SystemExit(
+            f"cannot read the GPU architecture ({detail}); pass --arch"
+        )
+    major, _, minor = values[0].partition(".")
+    if not (major.isdigit() and minor.isdigit()):
+        raise SystemExit(
+            f"unexpected compute capability {values[0]!r}; pass --arch"
+        )
+    return f"sm_{major}{minor}"
+
+
 def run_subprocess(
     cmd: list,
     logger: Optional[logging.Logger] = None,
