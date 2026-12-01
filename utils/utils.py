@@ -12,6 +12,33 @@ from typing import List
 
 
 # ---------------------------------------------------------------------------
+#  Logging: "stage" level (between INFO and WARNING) for key pipeline nodes
+# ---------------------------------------------------------------------------
+STAGE_LOG_LEVEL = 25
+logging.addLevelName(STAGE_LOG_LEVEL, "STAGE")
+
+# Maps the --log_detail choice to the minimum level written to console and file.
+LOG_DETAIL_LEVELS = {
+    "stage": STAGE_LOG_LEVEL,   # only key pipeline milestones + warnings/errors
+    "info": logging.INFO,       # full INFO output, including subprocess output
+    "debug": logging.DEBUG,
+}
+
+
+def log_stage(logger: logging.Logger, message: str, *args) -> None:
+    """Log a key pipeline milestone that stays visible in ``stage`` detail mode."""
+    logger.log(STAGE_LOG_LEVEL, message, *args)
+
+
+def describe_command(cmd: list) -> str:
+    """Short ``<executable> <subcommand>`` label used for stage-level logging."""
+    parts = [os.path.basename(str(cmd[0]))]
+    if len(cmd) > 1 and not str(cmd[1]).startswith("-"):
+        parts.append(str(cmd[1]))
+    return " ".join(parts)
+
+
+# ---------------------------------------------------------------------------
 #  GPU memory monitoring – multi-fallback: pynvml → nvidia-smi
 # ---------------------------------------------------------------------------
 _GPU_MONITOR_AVAILABLE = False
@@ -262,6 +289,13 @@ def run_subprocess(
         for h in logger.handlers
     )
 
+    # Key-node markers: the short command label and its duration stay visible in
+    # "stage" detail mode; the full command line is kept for "info" mode.
+    stage_start = time.time()
+    stage_label = describe_command(cmd)
+    logger.info(f"Running: {subprocess.list2cmdline([str(part) for part in cmd])}")
+    log_stage(logger, f"Running: {stage_label}")
+
     try:
         process = subprocess.Popen(
             cmd,
@@ -315,6 +349,7 @@ def run_subprocess(
         return -1
 
     process.wait()
+    elapsed_time = time.time() - stage_start
 
     # ---- report & accumulate memory usage ----
     if mem_monitor is not None:
@@ -335,10 +370,10 @@ def run_subprocess(
                     peak_memory["gpu_mb"][idx] = used_mb
 
     if process.returncode != 0:
-        logger.error(f"Command failed with exit code {process.returncode}.")
+        logger.error(f"Command failed with exit code {process.returncode} after {elapsed_time:.2f} s.")
         return -1
     else:
-        logger.info("Command completed successfully.")
+        log_stage(logger, f"Done: {stage_label} ({elapsed_time:.2f} s)")
         return 0
 
 

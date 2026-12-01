@@ -27,6 +27,8 @@ from utils.utils import (
     clear_folder,
     move_files,
     gpu_architecture,
+    log_stage,
+    LOG_DETAIL_LEVELS,
 )
 from sfm.database import (
     ReadColmapDatabase,
@@ -133,7 +135,7 @@ parser.add_argument("--max_image_size", type=int, default=-1, help="maximum imag
 parser.add_argument("--match_strategy", "-ms", type=str, default="vocab_tree", choices=["exhaustive", "sequential", "vocab_tree", "spatial", "by_pose_prior", "threshold", "sequential_custom", "custom"], help="Matching strategy to use")
 parser.add_argument("--match_alg", "-ma", type=str, default="FLEXGLUE", choices=ENABLED_MATCHERS, help="Matching type for COLMAP (e.g., ALIKED_LIGHTGLUE, ALIKED_N32)")
 parser.add_argument("--vocab_feature_num", type=int, default=0, help="vocab tree retrial feature num")
-parser.add_argument("--mapper", default="global", type=str, choices=["incremental", "acc", "global", "hierarchical", "hierarchical_acc", "pos_prior", "pose_prior_global", "pose_prior_incremental"], help="Algorithm for matching and mapping: colmap / acc / global / hierarchical / hierarchical_acc / pose_prior")
+parser.add_argument("--mapper", default="acc", type=str, choices=["incremental", "acc", "global", "hierarchical", "hierarchical_acc", "pos_prior", "pose_prior_global", "pose_prior_incremental"], help="Algorithm for matching and mapping: colmap / acc / global / hierarchical / hierarchical_acc / pose_prior")
 parser.add_argument("--max_feature_num", "-mfn", default=2048, type=int, choices=[2048, 3840, 8192], help="Maximum number of features to extract per image")
 parser.add_argument("--anms_selected_num", "-asn", default=-1, type=int, help="Maximum number of features to retain per image after final selection")
 parser.add_argument("--cell_num", "-cn", default=-1, type=int, help="Number of cells for ANMS feature selection")
@@ -188,6 +190,8 @@ parser.add_argument("--track_min_num_views_per_track", type=int, default=3, help
 parser.add_argument("--final_min_num_points3D", type=int, default=5, help="Final minimum number of 3D points")
 parser.add_argument("--final_min_num_covisible_images", type=int, default=3, help="Final minimum number of covisible images")
 parser.add_argument("--log_level", default="0", type=int, help="Set the logging level")
+parser.add_argument("--log_detail", default="stage", type=str, choices=["stage", "info", "debug"], help="Detail of run-sfm's own console/file log: 'stage' (default) only logs key pipeline milestones and warnings/errors, 'info' logs everything including COLMAP output, 'debug' logs everything plus debug messages")
+parser.add_argument("--record_parameters", default=False, action="store_true", help="Whether to record the parameters to a log file")
 parser.add_argument("--visualize_matches", "-vis", action="store_true", help="Whether to visualize matches")
 parser.add_argument("--visualize_keypoints", "-viskpts", action="store_true", help="Whether to visualize all keypoints on each image")
 parser.add_argument("--clean", action="store_true", help="Whether to clean the output directory")
@@ -241,15 +245,16 @@ def resource_path() -> str:
 
 
 # ============================ Logging setup ===============================
-log_level = args.log_level
+log_level = args.log_level  # forwarded to COLMAP only; Python handlers use --log_detail
+handler_level = LOG_DETAIL_LEVELS[args.log_detail]
 log_formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
 
 logger = logging.getLogger()
-logger.setLevel(log_level)
+logger.setLevel(handler_level)
 
 # Console handler
 ch = logging.StreamHandler(sys.stdout)
-ch.setLevel(log_level)
+ch.setLevel(handler_level)
 ch.setFormatter(log_formatter)
 logger.addHandler(ch)
 
@@ -259,12 +264,13 @@ os.makedirs(log_dir, exist_ok=True)
 now_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
 log_file = os.path.join(log_dir, f"run-sfm-{now_str}.log")
 fh = logging.FileHandler(log_file, encoding="utf-8")
-fh.setLevel(log_level)
+fh.setLevel(handler_level)
 fh.setFormatter(log_formatter)
 logger.addHandler(fh)
 
 # =========================== Record parameters to log file ==========================
-record_args(logger, args)
+if args.record_parameters:
+    record_args(logger, args)
 
 # ============================ Timeing variables ===============================
 start_time = time.time()
@@ -410,14 +416,14 @@ else:
 
 # ========================== clean output directory ==========================
 if args.clean:
-    logger.info(f"Cleaning output directory: {output_path}")
+    log_stage(logger, f"Cleaning output directory: {output_path}")
     try:
         clear_folder(output_path)
     except Exception as e:
-        logger.info(f"Failed to clean output directory: {e}")   
+        logger.warning(f"Failed to clean output directory: {e}")   
 
 # ========================== Start of the pipeline ============================
-logger.info("=== Starting Structure-from-Motion Pipeline ===")
+log_stage(logger, "=== Starting Structure-from-Motion Pipeline ===")
 logger.info(f"Source path: {args.source_path}")
 logger.info(f"Output path: {output_path}")
 distorted_sparse_path = os.path.join(output_path, "distorted/sparse")
@@ -428,11 +434,11 @@ images_dir = os.path.join(args.source_path, args.image_dir)
 matched_images_pairs_path = os.path.join(distorted_sparse_path, "image_pairs.txt")
 
 input_img_num, images_full_path = count_images_in_dir_recursive(images_dir)
-logger.info(f"input images num: {input_img_num}")
+log_stage(logger, f"input images num: {input_img_num}")
 image_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff'}
 images_full_path = sorted(images_full_path)
 images_list_path_file = ""
-logger.info(f"Found {len(images_full_path)} images")
+log_stage(logger, f"Found {len(images_full_path)} images")
 
 if args.match_alg == "FLEXGLUE":
     flexglue_descriptor_dir_path = os.path.join(output_path, args.flexglue_descriptor_dir_path)
@@ -502,7 +508,7 @@ if args.pose_prior is not None and len(args.pose_prior) > 0:
       
     if args.match_strategy == "by_pose_prior":
         pre_match_start = time.time()
-        logger.info(f"Finding image pairs based on low-pricision poses from: {args.pose_prior}")        
+        log_stage(logger, f"Finding image pairs based on low-pricision poses from: {args.pose_prior}")        
         _ = compute_matched_image_pairs_by_pose_prior(
             cameras=prior_cameras,
             poses=prior_images,
@@ -513,7 +519,7 @@ if args.pose_prior is not None and len(args.pose_prior) > 0:
             min_overlap=args.min_overlap
         )
         pre_match_time = time.time() - pre_match_start
-        logger.info(f"Using {len(images_full_path)} images, pre-matching time: {pre_match_time:.2f} s")
+        log_stage(logger, f"Using {len(images_full_path)} images, pre-matching time: {pre_match_time:.2f} s")
 
 # ======================== Initialize database ==================================
 # 若指定了先验相机内参文件（--prior_camera_file），则优先使用该文件初始化数据库：
@@ -527,7 +533,7 @@ if prior_camera_file:
         logger.error(f"Prior camera file not found: {prior_camera_file}")
         sys.exit(1)
 
-    logger.info("Initializing COLMAP database from prior camera file ...")
+    log_stage(logger, "Initializing COLMAP database from prior camera file ...")
     database_init_success = initialize_colmap_database_from_prior_camera_file(
         database_path=database_path,
         images_dir=images_dir,
@@ -561,7 +567,7 @@ else:
         else:
             camera_assignment = "per_image"
 
-        logger.info("Initializing COLMAP database with metadata ...")
+        log_stage(logger, "Initializing COLMAP database with metadata ...")
         database_init_success = initialize_colmap_database(
             database_path=database_path,
             images_dir= images_dir,
@@ -597,7 +603,7 @@ if args.create_mask:
             sys.exit(1)
         camera_mask_path = os.path.join(args.source_path, "mask.png")
         create_mask_for_image(images_full_path[0], camera_mask_path, *mask_params)
-        logger.info(f"Created camera mask: {camera_mask_path}")
+        log_stage(logger, f"Created camera mask: {camera_mask_path}")
     else:
         image_mask_path = os.path.join(args.source_path, "mask")
         create_image_masks(
@@ -609,17 +615,17 @@ if args.create_mask:
             center_width=args.center_width,
             center_height=args.center_height,
         )
-        logger.info(f"Created image masks under: {image_mask_path}")
+        log_stage(logger, f"Created image masks under: {image_mask_path}")
 
 
 # ========================= Feature extraction ==================================
 image_features = None
 if args.external_feature:
-    logger.info("Using external feature extraction...")
+    log_stage(logger, "Using external feature extraction...")
     from sfm.feature_extractor_external import extract_neural_features
 
     if not database_init_success:
-        logger.info("Initializing COLMAP database before external feature extraction ...")
+        log_stage(logger, "Initializing COLMAP database before external feature extraction ...")
         database_init_success = initialize_colmap_database(
             database_path=database_path,
             images_dir=images_dir,
@@ -641,7 +647,7 @@ if args.external_feature:
         logger=logger
     )
     feature_extraction_time = time.time() - feature_start
-    logger.info(f"external feature extraction time: {feature_extraction_time:.2f} s (including database writes)")
+    log_stage(logger, f"external feature extraction time: {feature_extraction_time:.2f} s (including database writes)")
     
 else:
     feat_extraction_cmd = get_feature_extractor_cmd(
@@ -682,11 +688,11 @@ else:
         flexglue_descriptor_engine_path=flexglue_descriptor_engine_path,
         flexglue_descriptor_onnx_path=flexglue_descriptor_model_path)
 
-    logger.info("Starting feature extraction with COLMAP ...")
+    log_stage(logger, "Starting feature extraction with COLMAP ...")
     t0 = time.time()
     run_subprocess(feat_extraction_cmd, logger, monitor_memory=args.monitor_memory, peak_memory=peak_memory)
     feature_extraction_time = time.time() - t0
-    logger.info(f"Feature extraction done in {feature_extraction_time:.2f} s")
+    log_stage(logger, f"Feature extraction done in {feature_extraction_time:.2f} s")
 
 # ======================== AnyCalib camera calibration (optional) ==========================
 if args.single_view_calibrate:
@@ -703,7 +709,7 @@ if args.single_view_calibrate:
         "Selected %d calibration images from the database; list: %s",
         len(calibrate_image_names), calibrate_images_list_path
     )
-    logger.info("Starting single-view camera calibration with COLMAP ...")
+    log_stage(logger, "Starting single-view camera calibration with COLMAP ...")
     single_view_calibrate_cmd = get_single_view_calibrate_cmd(
         colmap_command=colmap_command,
         database_path=database_path,
@@ -722,7 +728,7 @@ if args.single_view_calibrate:
     )
     if calibration_result != 0:
         logger.error("Single-view camera calibration failed")
-    logger.info("Single-view camera calibration completed successfully")
+    log_stage(logger, "Single-view camera calibration completed successfully")
 
 # ======================== Import prior poses (optional) ==========================
 if args.pos_file:
@@ -732,7 +738,7 @@ if args.pos_file:
         "--database_path", database_path,
         "--pose_prior_json_path", args.pos_file,
     ]
-    logger.info("Importing prior poses into COLMAP database using pose_prior_importer...")
+    log_stage(logger, "Importing prior poses into COLMAP database using pose_prior_importer...")
     run_subprocess(pose_importer_cmd, logger, monitor_memory=args.monitor_memory, peak_memory=peak_memory)
 
 # ======================== config Rig =============================================
@@ -749,7 +755,7 @@ if args.pos_file:
 
 # ========================= Visualize keypoints (optional) =========================
 if args.visualize_keypoints:
-    logger.info("Visualizing all keypoints on images...")
+    log_stage(logger, "Visualizing all keypoints on images...")
     keypoints_dict, image_names = read_all_keypoints(database_path)
     if not keypoints_dict:
         logger.warning("No keypoints found in database, skipping keypoint visualization")
@@ -770,10 +776,9 @@ if args.visualize_keypoints:
         logger.info(f"Keypoint visualization saved to: {vis_kpts_dir}")
 
 # ========================= Feature matching =========================
-logger.info("Starting feature matching...")
+log_stage(logger, "Starting feature matching...")
 
 match_start = time.time()
-logger.info("Starting feature matching...")
 if image_features is not None and (args.external_match or args.match_strategy == "threshold"):
     from sfm.match_external import match_features_with_lightglue
 
@@ -785,7 +790,7 @@ if image_features is not None and (args.external_match or args.match_strategy ==
     feature_type = "aliked" if args.feature_type.lower().startswith("aliked") else args.feature_type
     logger.info(f"Using {feature_type} features for matching")
 
-    logger.info(f"starting retrieving image pairs using vocab tree for {args.feature_type} features...")
+    log_stage(logger, f"starting retrieving image pairs using vocab tree for {args.feature_type} features...")
     vocab_tree_retriever_start = time.time()
     vocab_tree_retriever_cmd = get_vocab_tree_retriever_cmd(
         colmap_command=colmap_command,
@@ -799,7 +804,7 @@ if image_features is not None and (args.external_match or args.match_strategy ==
     )
     run_subprocess(vocab_tree_retriever_cmd, logger, monitor_memory=args.monitor_memory, peak_memory=peak_memory)
     vocab_tree_retriever_time = time.time() - vocab_tree_retriever_start
-    logger.info(f"Vocab tree retrieval done in {vocab_tree_retriever_time:.2f} s")
+    log_stage(logger, f"Vocab tree retrieval done in {vocab_tree_retriever_time:.2f} s")
 
    
     match_start = time.time()
@@ -819,7 +824,7 @@ if image_features is not None and (args.external_match or args.match_strategy ==
     
 
     # --- Import matches using COLMAP matches_importer ---
-    logger.info("Importing matches into COLMAP database using matches_importer...")
+    log_stage(logger, "Importing matches into COLMAP database using matches_importer...")
     logger.info(f"Match list path: {matched_images_pairs_path}")
     logger.info(f"Database path: {database_path}")
     # feature_match_type = "SIFT_BRUTEFORCE"
@@ -840,7 +845,7 @@ if image_features is not None and (args.external_match or args.match_strategy ==
     )
     run_subprocess(matches_importer_cmd, logger, monitor_memory=args.monitor_memory, peak_memory=peak_memory)
     feature_matching_time = time.time() - match_start + pre_match_time
-    logger.info(f"Matches imported successfully, match time: {feat_match_time}, match and import time: {feature_matching_time}")    
+    log_stage(logger, f"Matches imported successfully, match time: {feat_match_time}, match and import time: {feature_matching_time}")    
 
 else:  
     if args.match_strategy == "exhaustive":
@@ -871,7 +876,7 @@ else:
             two_view_geometry_max_error=args.two_view_geometry_max_error
         )
     elif args.match_strategy == "custom":
-        logger.info(f"Matching features based on custom image pairs from: {matched_images_pairs_path}")
+        log_stage(logger, f"Matching features based on custom image pairs from: {matched_images_pairs_path}")
         
         # Use matches_importer to import the sequential match list
         feat_matching_cmd = get_matches_importer_cmd(
@@ -912,7 +917,7 @@ else:
             logger=logger
         )
         
-        logger.info(f"Generated {len(match_pairs)} sequential match pairs (overlap={args.sequential_overlap})")
+        log_stage(logger, f"Generated {len(match_pairs)} sequential match pairs (overlap={args.sequential_overlap})")
         
         # Use matches_importer to import the sequential match list
         feat_matching_cmd = get_matches_importer_cmd(
@@ -941,7 +946,7 @@ else:
         )
     elif args.match_strategy == "sequential":
         # Use COLMAP's built-in sequential_matcher
-        logger.info("Using COLMAP built-in sequential matcher...")
+        log_stage(logger, "Using COLMAP built-in sequential matcher...")
         feat_matching_cmd = get_sequential_matcher_cmd(
             colmap_command=colmap_command,
             log_level=log_level,
@@ -1070,21 +1075,21 @@ else:
         sys.exit(1)
     run_subprocess(feat_matching_cmd, logger, monitor_memory=args.monitor_memory, peak_memory=peak_memory)
     feature_matching_time = time.time() - match_start + pre_match_time
-    logger.info(f"Feature matching done in {feature_matching_time:.2f} s")
+    log_stage(logger, f"Feature matching done in {feature_matching_time:.2f} s")
 
 matched_image_pairs_num = get_matched_image_pairs(database_path)
-logger.info(f"Total matched image pairs: {matched_image_pairs_num}")
+log_stage(logger, f"Total matched image pairs: {matched_image_pairs_num}")
 
 # ========================= Filter matches by inliers (optional) =========================
 if args.filt_match:
-    logger.info("Filtering matches by inliers before mapping...")
+    log_stage(logger, "Filtering matches by inliers before mapping...")
     filted_paris_num = filter_matches_by_inliers(
         database_path=database_path,
         min_num_inliers=args.filter_inlier_num_threshold,
         min_inlier_ratio=args.filter_inlier_ratio_threshold,
         logger=logger
     )
-    logger.info(f"Filtering done. removed pairs: {filted_paris_num}")
+    log_stage(logger, f"Filtering done. removed pairs: {filted_paris_num}")
 
 # ========================= Calibrate view graph =========================
 view_graph_calibrate_start = time.time()
@@ -1104,7 +1109,7 @@ view_graph_calibrate_cmd = [
 ]
 run_subprocess(view_graph_calibrate_cmd, logger, monitor_memory=args.monitor_memory, peak_memory=peak_memory)
 view_graph_calibrate_time = time.time() - view_graph_calibrate_start
-logger.info(f"View graph calibrate done in {view_graph_calibrate_time:.2f} s")
+log_stage(logger, f"View graph calibrate done in {view_graph_calibrate_time:.2f} s")
 
 # ========================= Visualize matches (optional) =========================
 if args.visualize_matches:
@@ -1122,10 +1127,10 @@ if args.visualize_matches:
 # ========================= Mapper / Bundle Adjustment =========================
 # input("Press Enter to start mapper or refine...")
 mapper_log_path = os.path.join(output_path, "mapper.log")
-logger.info("Starting mapper ...")
+log_stage(logger, "Starting mapper ...")
 mapper_start = time.time()
 if args.mapper == "acc":
-    logger.info("Using incremental mapper with acc mode ...")
+    log_stage(logger, "Using incremental mapper with acc mode ...")
     mapper_cmd = get_incremental_mapper_cmd(
         colmap_command=colmap_command,
         log_level=log_level,
@@ -1150,7 +1155,7 @@ if args.mapper == "acc":
         refine_extra_params=args.refine_extra_params
     )
 elif args.mapper == "hierarchical":
-    logger.info("Using hierarchical mapper...")
+    log_stage(logger, "Using hierarchical mapper...")
     mapper_cmd = get_hierarchical_mapper_cmd(
         colmap_command=colmap_command,
         log_level=log_level,
@@ -1162,7 +1167,7 @@ elif args.mapper == "hierarchical":
         abs_pose_min_inlier_ratio=min_inlier_ratio
     )
 elif args.mapper == "hierarchical_acc":
-    logger.info("Using hierarchical mapper with acc mode ...")
+    log_stage(logger, "Using hierarchical mapper with acc mode ...")
     mapper_cmd = get_hierarchical_mapper_cmd(
         colmap_command=colmap_command,
         log_level=log_level,
@@ -1185,7 +1190,7 @@ elif args.mapper == "hierarchical_acc":
         refine_extra_params=args.refine_extra_params
     )
 elif args.mapper == "global":
-    logger.info("Using global mapper...")
+    log_stage(logger, "Using global mapper...")
     mapper_cmd = get_global_mapper_cmd(
         colmap_command=colmap_command,
         log_level=log_level,
@@ -1213,7 +1218,7 @@ elif args.mapper == "global":
         final_min_num_covisible_images=args.final_min_num_covisible_images
     )
 elif args.mapper == "pose_prior_incremental":
-    logger.info("Using prior-pose-based incremental mapper...")
+    log_stage(logger, "Using prior-pose-based incremental mapper...")
     triangulate_cmd = get_points_triangulate_cmd(
         colmap_command=colmap_command,
         log_level=log_level,
@@ -1234,7 +1239,7 @@ elif args.mapper == "pose_prior_incremental":
     triangulate_start = time.time()
     run_subprocess(triangulate_cmd, logger, monitor_memory=args.monitor_memory, peak_memory=peak_memory)
     triangulate_time = time.time() - triangulate_start
-    logger.info(f"Pose prior triangulation completed in {triangulate_time:.2f} s")
+    log_stage(logger, f"Pose prior triangulation completed in {triangulate_time:.2f} s")
 
     # input("Press Enter to start bundle adjustment with pose prior...")
     ba_start = time.time()
@@ -1258,9 +1263,9 @@ elif args.mapper == "pose_prior_incremental":
     run_subprocess(ba_cmd, logger, monitor_memory=args.monitor_memory, peak_memory=peak_memory)
 
     ba_time = time.time() - ba_start
-    logger.info(f"Pose prior increment mapper bundle adjustment completed in {ba_time:.2f} s")
+    log_stage(logger, f"Pose prior increment mapper bundle adjustment completed in {ba_time:.2f} s")
 elif args.mapper == "pose_prior_global":
-    logger.info("Using global mapper with pose prior...")
+    log_stage(logger, "Using global mapper with pose prior...")
     max_normalized_reproj_error = args.max_normalized_reproj_error
     mapper_cmd = get_pose_prior_global_mapper_cmd(
         colmap_command=colmap_command,
@@ -1294,7 +1299,7 @@ elif args.mapper == "pose_prior_global":
         track_min_num_views_per_track=args.track_min_num_views_per_track
     )
 elif args.mapper == "pos_prior":
-    logger.info("Using incremental mapper with only images's position prior...")
+    log_stage(logger, "Using incremental mapper with only images's position prior...")
     mapper_cmd = get_pos_prior_mapper_cmd(
         colmap_command=colmap_command,
         log_level=log_level,
@@ -1323,7 +1328,7 @@ elif args.mapper == "pos_prior":
         prior_position_std_z  = 0.5      
     )
 else:
-    logger.info("Using incremental mapper...")
+    log_stage(logger, "Using incremental mapper...")
     mapper_cmd = get_incremental_mapper_cmd(
         colmap_command=colmap_command,
         log_level=log_level,
@@ -1367,11 +1372,11 @@ else:
             tri_complete_max_reproj_error= 5.0,
             tri_merge_max_reproj_error= 5.0)
         for it in range(0, args.refine_num):
-            logger.info(f" {it + 1} / {args.refine_num} reconstruction refine")
+            log_stage(logger, f" {it + 1} / {args.refine_num} reconstruction refine")
             run_subprocess(refine_cmd, logger, monitor_memory=args.monitor_memory, peak_memory=peak_memory)
         refine_time = time.time() - refine_start        
 mapper_time = time.time() - mapper_start + view_graph_calibrate_time
-logger.info(f"Mapper done in {mapper_time:.2f} s")
+log_stage(logger, f"Mapper done in {mapper_time:.2f} s")
 
 ## ======================== Final bundle adjustment with Ceres (optional) =========================
 final_ceres_ba_time = 0
@@ -1400,7 +1405,7 @@ if args.ba_local_backend == "CASPAR" or args.ba_global_backend == "CASPAR":
 
     final_ceres_ba_time = time.time() - final_ceres_ba_start    
     mapper_time += final_ceres_ba_time
-    logger.info(f"Final Ceres bundle adjustment done in {final_ceres_ba_time:.2f} s")
+    log_stage(logger, f"Final Ceres bundle adjustment done in {final_ceres_ba_time:.2f} s")
 
 # ========================= Image undistortion =========================
 # input("Press Enter to start image undistortion...")
@@ -1424,7 +1429,7 @@ if args.undistort:
     ]
     run_subprocess(img_undist_cmd, logger, monitor_memory=args.monitor_memory, peak_memory=peak_memory)
 undistort_time = time.time() - start_undistort
-logger.info(f"Image undistortion done, used time: {undistort_time:.2f} s.")
+log_stage(logger, f"Image undistortion done, used time: {undistort_time:.2f} s.")
 
 # ========================align sparse model to prior pose (if provided)=========================
 spare_original_path = os.path.join(output_path, "sparse")
@@ -1437,7 +1442,7 @@ get_aligned_sparse_model_cmd = get_model_align_cmd(colmap_command,
                     output_path = spare_aligned_path,
                     ref_is_gps=args.ref_is_gps,
                     alignment_max_error = 1.0)
-logger.info("Aligning sparse model to prior image positions (if provided) ...")
+log_stage(logger, "Aligning sparse model to prior image positions (if provided) ...")
 aligned_ret = run_subprocess(get_aligned_sparse_model_cmd, logger, monitor_memory=args.monitor_memory, peak_memory=peak_memory)
 if aligned_ret != 0:
     logger.warning("Sparse model alignment failed or no prior pose provided, keeping original sparse model")
@@ -1449,20 +1454,20 @@ if args.cropped_width > 0 and args.cropped_height > 0:
     if not os.path.isdir(undistorted_images_path):
         raise FileNotFoundError(f"Undistorted image directory not found: {undistorted_images_path}")
 
-    logger.info(f"Cropping undistorted images to {args.cropped_width}x{args.cropped_height} (symmetric crop, output may be 1 px smaller) ...")
+    log_stage(logger, f"Cropping undistorted images to {args.cropped_width}x{args.cropped_height} (symmetric crop, output may be 1 px smaller) ...")
     crop_result = crop_images_inplace(
         input_dir=undistorted_images_path,
         crop_width=args.cropped_width,
         crop_height=args.cropped_height,
     )
-    logger.info(f"Image cropping completed: {crop_result}")
+    log_stage(logger, f"Image cropping completed: {crop_result}")
 
     ## ======================== modify intrinsic in camera.bin to adjust cropped images =============
     cameras_bin_path = os.path.join(output_path, "sparse", "0", "cameras.bin")
     if not os.path.isfile(cameras_bin_path):
         raise FileNotFoundError(f"COLMAP camera file not found: {cameras_bin_path}")
 
-    logger.info("Updating sparse camera intrinsics for cropped images ...")
+    log_stage(logger, "Updating sparse camera intrinsics for cropped images ...")
     update_cameras_for_center_crop(
         cameras_bin_path=cameras_bin_path,
         crop_width=args.cropped_width,
@@ -1499,21 +1504,21 @@ total_time = time.time() - start_time
 sparse_reconstruction_time = feature_extraction_time + feature_matching_time + mapper_time
 pair_match_time = feature_matching_time / matched_image_pairs_num if matched_image_pairs_num > 0 else 0
 
-logger.info("Done. Timing statistics:")
-logger.info(f"  Feature extraction: {int(feature_extraction_time // 60)} min {feature_extraction_time % 60:.2f} s, per image: {feature_extraction_time * 1000 / input_img_num:.1f} ms")
-logger.info(f"  Feature matching: {int(feature_matching_time // 60)} min {feature_matching_time % 60:.2f} s")
-logger.info(f"  Matched image pairs: {matched_image_pairs_num}")
-logger.info(f"  Average time per image pair: {pair_match_time * 1000:.1f} ms")
-logger.info(f"  View Grpha Calibrate time: {int(view_graph_calibrate_time // 60)} min {view_graph_calibrate_time % 60:.2f} s")
-logger.info(f"  Triangulation time: {int(triangulate_time // 60)} min {triangulate_time % 60:.2f} s")
-logger.info(f"  Bundle Adjustment time: {int(ba_time // 60)} min {ba_time % 60:.2f} s")
-logger.info(f"  Final Ceres BA time: {int(final_ceres_ba_time // 60)} min {final_ceres_ba_time % 60:.2f} s")
-logger.info(f"  Refine time: {int(refine_time // 60)} min {refine_time % 60:.2f} s")
-logger.info(f"  Mapper: {int(mapper_time // 60)} min {mapper_time % 60:.2f} s")
-logger.info(f"  Sparse reconstruction: {int(sparse_reconstruction_time // 60)} min {sparse_reconstruction_time % 60:.2f} s")
-logger.info(f"  Image undistortion: {int(undistort_time // 60)} min {undistort_time % 60:.2f} s")
-logger.info(f"  Total time: {int(total_time // 60)} min {total_time % 60:.2f} s")
-logger.info(f"  Number of images registered: {registered_images_num} / {input_img_num}")
+log_stage(logger, "Done. Timing statistics:")
+log_stage(logger, f"  Feature extraction: {int(feature_extraction_time // 60)} min {feature_extraction_time % 60:.2f} s, per image: {feature_extraction_time * 1000 / input_img_num:.1f} ms")
+log_stage(logger, f"  Feature matching: {int(feature_matching_time // 60)} min {feature_matching_time % 60:.2f} s")
+log_stage(logger, f"  Matched image pairs: {matched_image_pairs_num}")
+log_stage(logger, f"  Average time per image pair: {pair_match_time * 1000:.1f} ms")
+log_stage(logger, f"  View Grpha Calibrate time: {int(view_graph_calibrate_time // 60)} min {view_graph_calibrate_time % 60:.2f} s")
+log_stage(logger, f"  Triangulation time: {int(triangulate_time // 60)} min {triangulate_time % 60:.2f} s")
+log_stage(logger, f"  Bundle Adjustment time: {int(ba_time // 60)} min {ba_time % 60:.2f} s")
+log_stage(logger, f"  Final Ceres BA time: {int(final_ceres_ba_time // 60)} min {final_ceres_ba_time % 60:.2f} s")
+log_stage(logger, f"  Refine time: {int(refine_time // 60)} min {refine_time % 60:.2f} s")
+log_stage(logger, f"  Mapper: {int(mapper_time // 60)} min {mapper_time % 60:.2f} s")
+log_stage(logger, f"  Sparse reconstruction: {int(sparse_reconstruction_time // 60)} min {sparse_reconstruction_time % 60:.2f} s")
+log_stage(logger, f"  Image undistortion: {int(undistort_time // 60)} min {undistort_time % 60:.2f} s")
+log_stage(logger, f"  Total time: {int(total_time // 60)} min {total_time % 60:.2f} s")
+log_stage(logger, f"  Number of images registered: {registered_images_num} / {input_img_num}")
 
 # ---- cumulative peak memory summary ----
 if peak_memory and (peak_memory.get("cpu_mb", 0) > 0 or peak_memory.get("gpu_mb")):

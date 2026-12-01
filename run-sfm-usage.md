@@ -256,6 +256,7 @@ image.jpg.png
 | `--no_gpu`              |             关闭 | 禁用 GPU                                |
 | `--clean`               |             关闭 | 清理输出目录后再运行                    |
 | `--monitor_memory`      |             关闭 | 监控 COLMAP 进程的 CPU/GPU 内存         |
+| `--log_detail`          |          `stage` | run-sfm 自身日志详细程度：`stage` 只输出关键节点、`info` 输出全部 INFO（含 COLMAP 输出）、`debug` 输出调试信息。控制台与日志文件同时生效 |
 
 ### 7.2 相机参数
 
@@ -367,6 +368,8 @@ output-debug/
 ├── keypoints_vis/          # 使用 --visualize_keypoints 时生成
 └── run-sfm-YYYY-MM-DD-HH-MM-SS.log
 ```
+
+日志默认只输出关键节点的开始/结束信息（如 `Running: colmap ...`、`Command completed successfully in 12.34 s.`、各阶段耗时汇总）以及警告和错误；COLMAP 的逐行输出等细节不会打印。需要排查问题时可用 `--log_detail info` 输出完整日志（与旧版行为一致）。
 
 ## 9. 常见问题
 
