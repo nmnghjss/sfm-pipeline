@@ -312,7 +312,7 @@ if os_type == 'Windows':
     # colmap_path = "D:\\Programs\\Release-colmap-dev-4.3.0-wl-20261120\\colmap.exe"
     # colmap_path = os.path.join(current_path, "Release-main_261119/colmap.exe")
     # colmap_path = os.path.join(current_path, "Release-colmap-dev-4.3.0-wl-20261016/colmap.exe")
-    colmap_path = os.path.join(current_path, "Release-colmap-dev-4.3.0-wl-20261130/colmap.exe")
+    colmap_path = os.path.join(current_path, "Release-colmap-dev-4.3.0-wl-20261201/colmap.exe")
     
 else:
     colmap_path = "colmap"
@@ -1202,9 +1202,9 @@ elif args.mapper == "global":
         ra_max_rotation_error_final_deg=args.ra_max_rotation_error_final_deg,
         max_normalized_reproj_error=args.max_normalized_reproj_error,
         globalMapper_min_tri_angle_deg=args.global_mapper_min_tri_angle_deg,
-        tri_complete_max_reproj_error=15, #15
-        tri_merge_max_reproj_error=15, #15
-        tri_min_angle= 1, #1   
+        tri_complete_max_reproj_error=4, #15
+        tri_merge_max_reproj_error=4, #15
+        tri_min_angle=1.5, #1   
         track_min_num_views_per_track=args.track_min_num_views_per_track,
         refine_focal_length=args.refine_focal_length,
         refine_principal_point=args.refine_principal_point,
