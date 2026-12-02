@@ -3,37 +3,66 @@
 """
 xgrids_to_pipeline.py
 =====================
-把 XGRIDS（其域）手持扫描仪数据适配成 run_laser_sfm_pipeline.py 认识的 data_dir 布局。
+把 XGRIDS（其域）Lixel K1 的一次采集目录适配成 lidar_data_parser.py 的输入布局。
 
-输入（一次采集目录，如 0709-001_2026-07-09-141245/）：
+输入（一次采集目录）：
     <data_dir>/<name>.xbin              XBAG 容器（视频流 + 标定包）
     <data_dir>/project_data/poses.csv  LIO 实时轨迹（秒, x y z qx qy qz qw）
     <data_dir>/map.las                 SLAM 彩色点云地图
 
-输出（--out_dir，默认 <data_dir>/pipeline_input）：
-    cameras/left/<ns>.jpg              cam0 鱼眼帧（JPEG，文件名=纳秒时间戳）
-    cameras/right/<ns>.jpg           cam1 鱼眼帧
-    info/calibration.json            kb4(=OpenCV fisheye) 内参 + transform_from_lidar
+输出（--output_dir，默认 <data_dir>/pipeline_input）：
+    fisheye-images/left/<ns>.jpg     鱼眼帧（JPEG，文件名=纳秒时间戳）
+    fisheye-images/right/<ns>.jpg    鱼眼帧
+    info/calibration.json            kb4 内参 + transform_from_lidar + imu 杆臂
     odom-realtime.csv                poses.csv 时间戳 ×1e9（纳秒）
     colorized-realtime.las           map.las 硬链接/复制
-    frames_ts.csv                    每帧时间戳对照（cam, frame_idx, ts_ns）
-    validation/                      las 点云 → 鱼眼图投影叠加（外参方向目检）
-    step1/                           可选：直接调用 real_time_to_colmap.py 的输出
+    frames_ts.csv                    每帧时间戳对照（cam, frame_tag, ts_ns）
+    xbin_configs/                    xbin 里的原始标定文件（原样落盘，便于排查）
+    validation/                      可选（--validate）：点云 → 图像投影叠加
+    adapter_summary.json             本次适配使用的各项参数
 
-外参方向说明
-------------
+用法
+----
+    # 1) 适配
+    python lidar_tools/xgrids_to_pipeline.py \\
+        --data_dir   <采集目录> \\
+        --output_dir <采集目录>/pipeline_input
+
+    # 2) 构建 COLMAP 模型（左右两路 + LiDAR 点云 + odom 位姿）
+    #    lidar_data_parser.py 从 <output_dir>/fisheye-images/{left,right} 读图，
+    #    所以这里把 --output_dir 指到同一个目录（加 --skip_extract 跳过 mcap 提取）。
+    python lidar_tools/lidar_data_parser.py \\
+        --data_dir   <采集目录>/pipeline_input \\
+        --output_dir <采集目录>/pipeline_input \\
+        --skip_extract --axis_align z180 --fmt bin
+
+外参方向
+--------
 其域 extrinsic_camera_lidar.yaml 的 transform 方向无文档，本脚本对两种假设
-(A: transform=T_lc 相机在激光系中的位姿; B: 为其逆) 都生成投影验证图，
-人工目检后通过 --extrinsic_mode a|b 定版（默认 b，先跑验证再决定）。
+(A: transform=T_lc 相机在激光系中的位姿; B: 为其逆) 都能生成投影验证图，
+人工目检后通过 --extrinsic_mode a|b 定版（默认 b）。
 
-相机1 的外参 = 相机0外参 与 camera.yaml 中 camera_1.camera_pose 的串联，
-串联顺序同样给两种假设（--cam1_chain left|right）。
+相机 1 的外参 = 相机 0 外参 与 camera.yaml 中 camera_1.camera_pose 的串联，
+串联方向同样给两种假设（--cam1_chain left|right）。
 
-随后接流水线：
-    python run_laser_sfm_pipeline.py \
-        --data_dir <out_dir> --output_dir <out_dir>/laser_sfm \
-        --colmap_exe <colmap.exe> --resume
-（本脚本 --run_step1 会先把帧摆到 01_lidar_colmap/cameras 并写好 .done 标记）
+IMU -> LiDAR 杆臂（容易漏，漏了会整体错位）
+------------------------------------------
+project_data/poses.csv 是 LIO 输出的 body(IMU) 位姿，不是激光位姿；点云 map.las
+却是用激光位姿建起来的。lidar_data_parser.py 的链路是
+
+    T_wc = T_world_body @ T_il @ T_lc,      T_il 来自 calibration.json 的 imu 段
+
+因此本脚本必须把 extrinsic_imu_lidar.yaml 写进 calibration.json 的 "imu"：
+漏掉 T_il 会把相机整体平移 |t_il|（K1/K2 均为 ~9 cm 量级、沿轨迹几乎恒定），
+表现就是"点云和图像位姿之间有一个系统性的偏移"。用 --imu_extrinsic_mode
+切换 yaml 方向（默认 imu_to_lidar，与 extrinsic_camera_lidar.yaml 同约定），
+--imu_extrinsic_mode none 可退回旧行为（不加杆臂）；xbin 里没有该文件时会告警。
+
+坐标约定
+--------
+--axis_align 在本脚本里只作用于 --validate 的叠图，必须与解析器保持一致：
+K1 实测需要 z180（绕光轴 roll 180°），否则投影内容上下颠倒。
+真正的图像位姿由 lidar_data_parser.py 生成。
 """
 
 from __future__ import annotations
@@ -44,15 +73,24 @@ import json
 import os
 import re
 import shutil
-import struct
 import subprocess
 import sys
 from pathlib import Path
 
 import numpy as np
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from utils.unicode_paths import imread as unicode_imread, imwrite as unicode_imwrite
+
+# xbin 里视频记录的轮转顺序 -> 相机名（流索引，与 camera.yaml 的编号不是一回事）
+STREAM_CAMERAS = ((0, "left"), (1, "right"))
+# camera.yaml 里的 camera_N 编号 -> 相机名
+CONFIG_CAMERAS = ((0, "left"), (1, "right"))
+STREAM_OF_CAMERA = {name: stream for stream, name in STREAM_CAMERAS}
+# lidar_data_parser.py 读图的位置：<output_dir>/fisheye-images/{left,right}
+IMAGES_DIR = "fisheye-images"
 
 
 # ---------------------------------------------------------------------------
@@ -73,7 +111,6 @@ def yaml_key_list(text: str, key: str):
     m = re.search(rf"^\s*{re.escape(key)}:\s*\[(.*?)\]", text, re.M | re.S)
     if m:
         body = m.group(1)
-        # stop at first ']' already captured; may span lines
         return [float(x) for x in body.replace("\n", " ").split(",") if x.strip()]
     m = re.search(rf"^\s*{re.escape(key)}:\s*\n((?:\s*-\s*[^\n]+\n?)+)", text, re.M)
     if not m:
@@ -92,35 +129,55 @@ def yaml_key_scalar(text: str, key: str):
 
 
 def parse_camera_yaml(text: str):
+    """camera.yaml -> {camera_N: {intrinsic, distortion, camera_pose, width, height, camera_model}}"""
     cams = {}
-    for sec in ("camera_0", "camera_1"):
-        m = re.search(rf"^{sec}:\n(.*?)(?=^camera_1:|^calibrated:|\Z)", text, re.M | re.S)
-        body = m.group(1)
-        intr = yaml_key_list(body, "intrinsic")
-        dist = yaml_key_list(body, "distortion")
-        pose = yaml_key_list(body, "camera_pose")
-        w = int(float(yaml_key_scalar(body, "image_width")))
-        h = int(float(yaml_key_scalar(body, "image_height")))
-        cams[sec] = dict(intrinsic=intr, distortion=dist, camera_pose=pose, width=w, height=h)
+    pattern = r"^(camera_\d+):\n(.*?)(?=^camera_\d+:|^calibrated:|\Z)"
+    for match in re.finditer(pattern, text, re.M | re.S):
+        sec, body = match.group(1), match.group(2)
+        model_match = re.search(r"camera_model:\s*(\w+)", body)
+        cams[sec] = dict(
+            intrinsic=yaml_key_list(body, "intrinsic"),
+            distortion=yaml_key_list(body, "distortion"),
+            camera_pose=yaml_key_list(body, "camera_pose"),
+            width=int(float(yaml_key_scalar(body, "image_width"))),
+            height=int(float(yaml_key_scalar(body, "image_height"))),
+            camera_model=model_match.group(1) if model_match else "kb4",
+        )
     return cams
 
 
+def sort_yaml_content(content: bytes) -> bytes:
+    """Sort YAML mapping keys recursively while preserving sequence order."""
+    parsed = yaml.safe_load(content.decode("utf-8"))
+    return yaml.safe_dump(
+        parsed, allow_unicode=True, sort_keys=True, default_flow_style=False
+    ).encode("utf-8")
+
+
 # ---------------------------------------------------------------------------
-# xbin walking: frames + config files
+# xbin walking: video frames + config bundle
 # ---------------------------------------------------------------------------
 def walk_xbin(xbag_mod, xbin_path: Path):
-    """Yield dicts: video frames (cam, ts_ns, au bytes), configs {name: bytes}."""
+    """遍历 XBAG，返回 (frames, configs)。
+
+    frames  [(stream_idx, ts_ns, h264_annexb_au), ...]
+        stream_idx 是按"视频记录轮转顺序 % 2"推出的流索引（0/1），
+        再经 STREAM_CAMERAS 映射到 left/right；xbin 里没有显式的相机编号。
+    configs {文件名: 内容字节}，含 camera.yaml / extrinsic_*.yaml / imu.yaml 等。
+    """
     Xbag = xbag_mod.Xbag
     pb = xbag_mod.pb
     x = Xbag(str(xbin_path))
     _, front_end = x.header_msg()
     rec_start = x.first_record_off(front_end)
     video_rec_count = 0
-    frames = []  # (cam, ts_ns, au_bytes)
+    frames = []
     configs = {}
+
     for rec in x.records(rec_start):
-        if rec["topic"] == 5:
-            envelopes = [env for fld, wire, env in pb(rec["payload"]) if fld == 1 and wire == 2]
+        if rec["topic"] == 5:  # 视频 / 激光混流
+            envelopes = [env for fld, wire, env in pb(rec["payload"])
+                         if fld == 1 and wire == 2]
             rec_is_video = False
             parsed = []
             for env in envelopes:
@@ -129,14 +186,14 @@ def walk_xbin(xbag_mod, xbin_path: Path):
                 if vdata is not None and vdata[:4] == b"\x00\x00\x00\x01":
                     hdr = next((v2 for f2, w2, v2 in inner if f2 == 1), None)
                     hf = dict((f2, v2) for f2, w2, v2 in pb(hdr) if w2 == 0) if hdr else {}
-                    parsed.append((hf.get(2), vdata))  # ts in 0.5us units
+                    parsed.append((hf.get(2), vdata))  # ts 单位 0.5us
                     rec_is_video = True
             if rec_is_video:
                 cam = video_rec_count % 2
                 video_rec_count += 1
                 for ts_half_us, au in parsed:
                     frames.append((cam, int(ts_half_us) * 500, au))  # -> ns
-        elif rec["topic"] == 6:
+        elif rec["topic"] in (6, 7):  # 标定/配置包
             for fld, wire, item in pb(rec["payload"]):
                 if fld != 1 or wire != 2:
                     continue
@@ -148,6 +205,7 @@ def walk_xbin(xbag_mod, xbin_path: Path):
                         content = v2
                 if name and content:
                     configs[os.path.basename(name)] = content
+
     frames.sort(key=lambda f: (f[0], f[1]))
     return frames, configs
 
@@ -161,6 +219,8 @@ def decode_camera_frames(frames, cam, ffmpeg: str, work_dir: Path, out_dir: Path
     cam_frames.sort(key=lambda f: f[1])
     if max_frames > 0:
         cam_frames = cam_frames[:max_frames]
+    if not cam_frames:
+        return []
     tmp = work_dir / f"_cam{cam}"
     if tmp.exists():
         shutil.rmtree(tmp)
@@ -174,13 +234,13 @@ def decode_camera_frames(frames, cam, ffmpeg: str, work_dir: Path, out_dir: Path
          "-q:v", str(jpeg_quality), str(tmp / "f_%05d.jpg")],
         check=True)
     out_dir.mkdir(parents=True, exist_ok=True)
-    ts_table = []
     jpgs = sorted(tmp.glob("f_*.jpg"))
     assert len(jpgs) == len(cam_frames), \
         f"decoded {len(jpgs)} != frames {len(cam_frames)} for cam{cam}"
-    for (ts_ns, _), jpg in zip([(f[1], None) for f in cam_frames], jpgs):
-        dst = out_dir / f"{ts_ns}.jpg"
-        shutil.move(str(jpg), str(dst))
+    ts_table = []
+    for frame, jpg in zip(cam_frames, jpgs):
+        ts_ns = frame[1]
+        shutil.move(str(jpg), str(out_dir / f"{ts_ns}.jpg"))
         ts_table.append((cam, jpg.stem, ts_ns))
     shutil.rmtree(tmp)
     return ts_table
@@ -202,21 +262,21 @@ def inv4(T):
     return Ti
 
 
-def build_T_lc(extrinsic_vals, cam1_pose_vals, cam_idx: int,
+def build_T_lc(extrinsic_vals, cam_pose_vals, cam_idx: int,
                extrinsic_mode: str, cam1_chain: str):
     """Return T_lc: camera pose in lidar frame (p_lidar = T_lc @ p_cam)."""
     T_ext = mat4(extrinsic_vals)
     T_lc0 = T_ext if extrinsic_mode == "a" else inv4(T_ext)
     if cam_idx == 0:
         return T_lc0
-    T_10 = mat4(cam1_pose_vals)  # camera_1 pose in camera_0 frame (assumed)
+    T_n0 = mat4(cam_pose_vals)  # camera_1 pose in camera_0 frame (assumed)
     if cam1_chain == "left":
-        return T_lc0 @ T_10
-    return T_lc0 @ inv4(T_10)
+        return T_lc0 @ T_n0
+    return T_lc0 @ inv4(T_n0)
 
 
 def T_lc_to_transform_from_lidar(T_lc):
-    """pipeline calibration.json wants p_cam = T @ p_lidar (inverse of T_lc)."""
+    """calibration.json wants p_cam = T @ p_lidar (inverse of T_lc)."""
     T_cl = inv4(T_lc)
     return {
         "rotation": T_cl[:3, :3].tolist(),
@@ -224,8 +284,38 @@ def T_lc_to_transform_from_lidar(T_lc):
     }
 
 
+def build_imu_extrinsic(cfg_bytes: bytes, imu_extrinsic_mode: str):
+    """把 extrinsic_imu_lidar.yaml 转成 calibration.json 需要的 imu 段。
+
+    下游 lidar_data_parser.py 的链路是 T_wc = T_world_body @ T_il @ T_lc，
+    其中 T_il 由 imu[0].lidar_to_imu_transform 取逆得到。所以这里必须写 T_li
+    (p_imu = T_li @ p_lidar)，否则 body/IMU 位姿会被直接当成激光位姿用，
+    所有相机位置会整体偏掉一个 |t_il| 的常向量（表现为与点云的系统性错位）。
+
+    imu_extrinsic_mode:
+      imu_to_lidar (默认) —— yaml 与 extrinsic_camera_lidar.yaml 同约定，是 imu->lidar
+      lidar_to_imu        —— yaml 是 lidar->imu，需要先取逆
+    返回 (imu_entries, T_il)。
+    """
+    if imu_extrinsic_mode not in ("imu_to_lidar", "lidar_to_imu"):
+        raise ValueError(f"unsupported imu_extrinsic_mode: {imu_extrinsic_mode}")
+    T = mat4(yaml_key_list(cfg_bytes.decode("utf-8", "replace"), "transform"))
+    if imu_extrinsic_mode == "imu_to_lidar":
+        T_il, T_li = T, inv4(T)
+    else:
+        T_il, T_li = inv4(T), T
+    return [{
+        "name": "imu0",
+        "source": "extrinsic_imu_lidar.yaml",
+        "lidar_to_imu_transform": {
+            "rotation": T_li[:3, :3].tolist(),
+            "position": T_li[:3, 3].tolist(),
+        },
+    }], T_il
+
+
 # ---------------------------------------------------------------------------
-# validation: project las points into fisheye frames
+# validation: project the point cloud into the frames
 # ---------------------------------------------------------------------------
 def load_poses(poses_csv: Path):
     data = np.loadtxt(str(poses_csv), delimiter=",", comments="#")
@@ -235,46 +325,57 @@ def load_poses(poses_csv: Path):
 
 def interp_pose(t_query, ts, xyz, quat):
     from scipy.spatial.transform import Slerp, Rotation as R
-    idx = np.searchsorted(ts, t_query)
-    if idx == 0 or idx >= len(ts):
-        idx = min(max(idx, 1), len(ts) - 1)
     x = np.interp(t_query, ts, xyz[:, 0])
     y = np.interp(t_query, ts, xyz[:, 1])
     z = np.interp(t_query, ts, xyz[:, 2])
-    slerp = Slerp(ts, R.from_quat(quat))
-    r = slerp([t_query])[0]
+    r = Slerp(ts, R.from_quat(quat))([t_query])[0]
     T = np.eye(4)
     T[:3, :3] = r.as_matrix()
     T[:3, 3] = [x, y, z]
     return T
 
 
-def kb4_project(pts_cam, K, D):
-    """Project Nx3 camera-frame points with OpenCV fisheye (kb4) model."""
+def project_points(pts_cam, cfg):
+    """按相机模型把 Nx3 相机系点投到像素坐标（kb4 鱼眼 / OPENCV 针孔）。"""
     import cv2
     pts = pts_cam.reshape(-1, 1, 3).astype(np.float64)
-    uv, _ = cv2.fisheye.projectPoints(pts, np.zeros(3), np.zeros(3), K, D)
+    fx, fy, cx, cy = cfg["intrinsic"]
+    K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1.0]])
+    D = np.array(cfg["distortion"], dtype=np.float64)
+    if cfg.get("camera_model", "kb4") == "kb4":
+        uv, _ = cv2.fisheye.projectPoints(pts, np.zeros(3), np.zeros(3), K, D)
+    else:
+        uv, _ = cv2.projectPoints(pts, np.zeros(3), np.zeros(3), K, D)
     return uv.reshape(-1, 2)
 
 
+# 与 lidar_data_parser.align_to_colmap_axis 保持一致：右乘在相机系上
+AXIS_FIX = {
+    "none": np.eye(4),
+    "x180": np.diag([1.0, -1.0, -1.0, 1.0]),
+    "y180": np.diag([-1.0, 1.0, -1.0, 1.0]),
+    "z180": np.diag([-1.0, -1.0, 1.0, 1.0]),
+}
+
+
 def make_validation_overlays(las_path, poses_csv, frames, cams_cfg, extrinsic_vals,
-                             cam1_pose_vals, extrinsic_mode, cam1_chain,
+                             extrinsic_mode, cam1_chain,
                              out_dir: Path, frame_index: int, n_points: int = 60000,
-                             axis_align: str = "z180"):
+                             axis_align: str = "z180", T_il=None):
+    """把 map.las 采样点按当前链路投到两路图像上，用于目检外参方向。
+
+        T_wc = T_wl(odom) @ T_il(IMU->LiDAR) @ T_lc @ R_fix(axis_align)
+
+    与 lidar_data_parser.py 的 build_camera_pose + align_to_colmap_axis 一致。
+    """
     import cv2
     import laspy
 
-    # 与 real_time_to_colmap.py 的 align_to_colmap_axis 保持一致（右乘相机系）
-    AXIS_FIX = {"none": np.eye(4),
-                "x180": np.diag([1., -1., -1., 1.]),
-                "y180": np.diag([-1., 1., -1., 1.]),
-                "z180": np.diag([-1., -1., 1., 1.])}
     fix = AXIS_FIX[axis_align]
-
+    (out_dir / "validation").mkdir(parents=True, exist_ok=True)
     ts, xyz, quat = load_poses(poses_csv)
     las = laspy.read(str(las_path))
-    total = len(las.x)
-    stride = max(1, total // n_points)
+    stride = max(1, len(las.x) // n_points)
     P = np.vstack([las.x, las.y, las.z]).T.astype(np.float64)[::stride]
     rgb = np.vstack([las.red, las.green, las.blue]).T.astype(np.float64)[::stride]
     if rgb.max() > 255:
@@ -282,49 +383,41 @@ def make_validation_overlays(las_path, poses_csv, frames, cams_cfg, extrinsic_va
     rgb = np.clip(rgb, 0, 255).astype(np.uint8)
 
     results = {}
-    for cam_idx, cam_name in ((0, "left"), (1, "right")):
-        cam_frames = [f for f in frames if f[0] == cam_idx]
+    for cam_idx, cam_name in CONFIG_CAMERAS:
+        cam_frames = [f for f in frames if f[0] == STREAM_OF_CAMERA[cam_name]]
         if not cam_frames:
             continue
         ts_ns = cam_frames[min(frame_index, len(cam_frames) - 1)][1]
-        T_wl = interp_pose(ts_ns, ts, xyz, quat)  # lidar pose in world
-        T_lc = build_T_lc(extrinsic_vals, cam1_pose_vals, cam_idx,
+        cfg = cams_cfg[f"camera_{cam_idx}"]
+        T_wl = interp_pose(ts_ns, ts, xyz, quat)          # body pose in world
+        T_lc = build_T_lc(extrinsic_vals, cfg["camera_pose"], cam_idx,
                           extrinsic_mode, cam1_chain) @ fix
-        T_cw = inv4(T_wl @ T_lc)  # world -> camera
+        if T_il is not None:
+            T_lc = T_il @ T_lc
+        T_cw = inv4(T_wl @ T_lc)                          # world -> camera
+
         Pc = (T_cw[:3, :3] @ P.T).T + T_cw[:3, 3]
         front = Pc[:, 2] > 0.1
-
-        cfg = cams_cfg[f"camera_{cam_idx}"]
-        fx, fy, cx, cy = cfg["intrinsic"]
-        K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1.0]])
-        D = np.array(cfg["distortion"], dtype=np.float64)
-        uv = kb4_project(Pc[front], K, D)
+        uv = project_points(Pc[front], cfg)
         W, H = cfg["width"], cfg["height"]
         inb = (uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)
 
-        img_path = out_dir / "cameras" / cam_name / f"{ts_ns}.jpg"
-        img = unicode_imread(img_path)
+        img = unicode_imread(out_dir / IMAGES_DIR / cam_name / f"{ts_ns}.jpg")
         vis = cv2.resize(img, (1000, 750)) if img is not None else \
             np.zeros((750, 1000, 3), np.uint8)
         sx, sy = 1000.0 / W, 750.0 / H
-        pts_uv = uv[inb]
-        pts_rgb = rgb[front][inb]
-        for (u, v), c in zip(pts_uv[::2], pts_rgb[::2]):
+        for (u, v), c in zip(uv[inb][::2], rgb[front][inb][::2]):
             cv2.circle(vis, (int(u * sx), int(v * sy)), 1,
                        (int(c[2]), int(c[1]), int(c[0])), -1)
-        n_in = int(inb.sum())
-        n_front = int(front.sum())
+        n_in, n_front = int(inb.sum()), int(front.sum())
         results[cam_name] = dict(frame_ts=ts_ns, points_front=n_front,
                                  points_in_image=n_in, total=len(P))
         cv2.putText(vis, f"{cam_name} mode={extrinsic_mode}/{cam1_chain} "
-                         f"front={n_front}/{len(P)} inimg={n_in}",
+                         f"axis={axis_align} front={n_front}/{len(P)} inimg={n_in}",
                     (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
-        validation_path = (
-            out_dir / "validation" /
-            f"proj_{cam_name}_{extrinsic_mode}_{cam1_chain}.jpg"
-        )
-        if not unicode_imwrite(validation_path, vis):
-            raise RuntimeError(f"Cannot write validation image: {validation_path}")
+        path = out_dir / "validation" / f"proj_{cam_name}_{extrinsic_mode}_{cam1_chain}.jpg"
+        if not unicode_imwrite(path, vis):
+            raise RuntimeError(f"Cannot write validation image: {path}")
     return results
 
 
@@ -332,44 +425,48 @@ def make_validation_overlays(las_path, poses_csv, frames, cams_cfg, extrinsic_va
 # main
 # ---------------------------------------------------------------------------
 def main():
-    ap = argparse.ArgumentParser(description="XGRIDS data -> laser-sfm pipeline data_dir")
-    ap.add_argument("--data_dir", required=True, help="XGRIDS capture dir (xbin/map.las/project_data)")
-    ap.add_argument("--out_dir", default=None, help="output pipeline data_dir (default: <data_dir>/pipeline_input)")
-    ap.add_argument("--xbin", default=None, help="xbin path (default: single .xbin in data_dir)")
-    ap.add_argument("--xbag_script", default=r"G:\Data\Laser_data\123test\qy\extract_xbag.py",
-                    help="path to extract_xbag.py (Xbag reader)")
-    ap.add_argument("--ffmpeg", default=r"E:\software\LCC\LccStudio\build\runfiles\ffmpeg.exe")
-    ap.add_argument("--jpeg_quality", type=int, default=2, help="ffmpeg -q:v (default 2)")
-    ap.add_argument("--max_frames", type=int, default=0, help="limit frames per camera (0=all)")
+    ap = argparse.ArgumentParser(
+        description="XGRIDS K1 capture -> lidar_data_parser data_dir")
+    ap.add_argument("--data_dir", required=True,
+                    help="XGRIDS capture dir (xbin / map.las / project_data)")
+    ap.add_argument("--output_dir", default=None,
+                    help="output data_dir (default: <data_dir>/pipeline_input)")
+    ap.add_argument("--xbin", default=None,
+                    help="xbin path (default: single .xbin under data_dir)")
+    ap.add_argument("--xbag_script", default=r"utils\extract_xbag.py",
+                    help="path to extract_xbag.py (XBAG reader); relative to cwd")
+    ap.add_argument("--ffmpeg", default=r"tools\ffmpeg-9.0.1\bin\ffmpeg.exe",
+                    help="ffmpeg executable (falls back to one found on PATH)")
+    ap.add_argument("--jpeg_quality", type=int, default=2,
+                    help="ffmpeg -q:v, 1=best (default 2)")
+    ap.add_argument("--max_frames", type=int, default=0,
+                    help="limit frames per camera (0=all)")
     ap.add_argument("--extrinsic_mode", choices=["a", "b"], default="b",
                     help="a: extrinsic yaml = T_lc as-is; b: invert it (default b)")
+    ap.add_argument("--imu_extrinsic_mode",
+                    choices=["imu_to_lidar", "lidar_to_imu", "none"],
+                    default="imu_to_lidar",
+                    help="extrinsic_imu_lidar.yaml 的约定：imu_to_lidar(默认，与 "
+                         "extrinsic_camera_lidar.yaml 相同) / lidar_to_imu / none"
+                         "(不加 IMU 杆臂，poses.csv 当作激光位姿)")
     ap.add_argument("--cam1_chain", choices=["left", "right"], default="left",
-                    help="cam1 extrinsic chain: T_lc0@pose (left) or T_lc0@inv(pose) (right)")
-    ap.add_argument("--validate", action="store_true",
-                    help="render las->fisheye projection overlays into validation/ "
-                         "(runs both extrinsic modes regardless of --extrinsic_mode)")
-    ap.add_argument("--validate_frame", type=int, default=100)
-    ap.add_argument("--run_step1", action="store_true",
-                    help="after adapting, invoke real_time_to_colmap.py --skip_extract "
-                         "into <pipeline_output>/01_lidar_colmap and write .done marker")
-    ap.add_argument("--pipeline_output", default=None,
-                    help="pipeline output root for --run_step1 (default: <out_dir>/laser_sfm)")
-    ap.add_argument("--pipeline_root", default=r"G:\project\sfm-pipeline-dev_wl-20260629")
-    ap.add_argument("--step1_python", default=sys.executable)
+                    help="camN extrinsic chain: T_lc0@pose (left) or T_lc0@inv(pose) (right)")
     ap.add_argument("--axis_align", default="z180",
                     choices=["none", "x180", "y180", "z180"],
-                    help="相机系轴向对齐。XGRIDS K1 实测需要 z180（绕光轴 roll 180°），"
-                         "否则投影内容上下颠倒（高处点落到图像下半部）")
-    ap.add_argument("--num_points", type=int, default=500000)
-    ap.add_argument("--keep_radius", type=float, default=5.0)
+                    help="只影响 --validate 的投影叠图；必须与 lidar_data_parser.py 的 "
+                         "--axis_align 一致（K1 实测 z180）")
+    ap.add_argument("--validate", action="store_true",
+                    help="render point-cloud -> image overlays into validation/ "
+                         "(runs both extrinsic modes regardless of --extrinsic_mode)")
+    ap.add_argument("--validate_frame", type=int, default=100,
+                    help="which frame index of each camera to render (default 100)")
     args = ap.parse_args()
 
     data_dir = Path(args.data_dir).resolve()
-    out_dir = Path(args.out_dir).resolve() if args.out_dir else (data_dir / "pipeline_input")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "info").mkdir(exist_ok=True)
-    (out_dir / "cameras" / "left").mkdir(parents=True, exist_ok=True)
-    (out_dir / "cameras" / "right").mkdir(parents=True, exist_ok=True)
+    out_dir = Path(args.output_dir).resolve() if args.output_dir else (data_dir / "pipeline_input")
+    (out_dir / "info").mkdir(parents=True, exist_ok=True)
+    for _, cam_name in CONFIG_CAMERAS:
+        (out_dir / IMAGES_DIR / cam_name).mkdir(parents=True, exist_ok=True)
 
     xbin = Path(args.xbin) if args.xbin else next(data_dir.glob("*.xbin"))
     poses_csv = data_dir / "project_data" / "poses.csv"
@@ -380,61 +477,82 @@ def main():
 
     ffmpeg = args.ffmpeg if Path(args.ffmpeg).exists() else shutil.which("ffmpeg")
     if not ffmpeg:
-        raise SystemExit("[error] ffmpeg not found")
+        raise SystemExit("[error] ffmpeg not found (pass --ffmpeg)")
 
     # ---- 1. walk xbin ------------------------------------------------------
     print(f"[xbin] walking {xbin.name} ...")
     xbag_mod = load_xbag_module(Path(args.xbag_script))
     frames, configs = walk_xbin(xbag_mod, xbin)
-    n0 = sum(1 for f in frames if f[0] == 0)
-    n1 = sum(1 for f in frames if f[0] == 1)
-    print(f"[xbin] video frames: cam0={n0} cam1={n1}; configs: {sorted(configs)}")
+    counts = {name: sum(1 for f in frames if f[0] == stream)
+              for stream, name in STREAM_CAMERAS}
+    print(f"[xbin] video frames {counts}; configs: {sorted(configs)}")
 
     cfg_dir = out_dir / "xbin_configs"
     cfg_dir.mkdir(exist_ok=True)
     for name, content in configs.items():
-        (cfg_dir / name).write_bytes(content)
+        data = (sort_yaml_content(content)
+                if Path(name).suffix.lower() in {".yaml", ".yml"} else content)
+        (cfg_dir / name).write_bytes(data)
 
-    cam_yaml = configs["camera.yaml"].decode("utf-8", "replace")
-    cams_cfg = parse_camera_yaml(cam_yaml)
+    cams_cfg = parse_camera_yaml(configs["camera.yaml"].decode("utf-8", "replace"))
     ext_cl = yaml_key_list(configs["extrinsic_camera_lidar.yaml"]
                            .decode("utf-8", "replace"), "transform")
-    cam1_pose = cams_cfg["camera_1"]["camera_pose"]
 
-    # ---- 2. decode frames ---------------------------------------------------
+    # ---- 1.5 imu -> lidar 杆臂（poses.csv 是 IMU/body 位姿）-----------------
+    imu_entries, T_il = [], np.eye(4)
+    if args.imu_extrinsic_mode == "none":
+        print("[imu] disabled (--imu_extrinsic_mode none): poses.csv is treated as "
+              "the lidar pose; camera centres will be off by |t_il|")
+    elif "extrinsic_imu_lidar.yaml" not in configs:
+        print("[imu] WARNING: extrinsic_imu_lidar.yaml not in xbin; falling back to "
+              "identity T_il (poses treated as lidar poses)")
+    else:
+        imu_entries, T_il = build_imu_extrinsic(
+            configs["extrinsic_imu_lidar.yaml"], args.imu_extrinsic_mode)
+        print(f"[imu] T_il t={T_il[:3, 3].round(4)} "
+              f"(|t|={np.linalg.norm(T_il[:3, 3]):.4f} m), mode={args.imu_extrinsic_mode}")
+
+    # ---- 2. decode frames --------------------------------------------------
     ts_table = []
-    for cam, cam_name in ((0, "left"), (1, "right")):
-        print(f"[decode] cam{cam} -> cameras/{cam_name} ...")
+    for stream, cam_name in STREAM_CAMERAS:
+        print(f"[decode] stream{stream} -> {IMAGES_DIR}/{cam_name} ...")
         ts_table += decode_camera_frames(
-            frames, cam, ffmpeg, out_dir, out_dir / "cameras" / cam_name,
+            frames, stream, ffmpeg, out_dir, out_dir / IMAGES_DIR / cam_name,
             jpeg_quality=args.jpeg_quality, max_frames=args.max_frames)
     with open(out_dir / "frames_ts.csv", "w") as w:
         w.write("cam,frame_tag,ts_ns\n")
-        for cam, tag, ts_ns in ts_table:
-            w.write(f"{cam},{tag},{ts_ns}\n")
+        for stream, tag, ts_ns in ts_table:
+            w.write(f"{stream},{tag},{ts_ns}\n")
     print(f"[decode] wrote {len(ts_table)} jpgs")
 
-    # ---- 3. calibration.json ------------------------------------------------
-    calib = {"cameras": [], "imu": []}
-    for cam_idx, cam_name in ((0, "left"), (1, "right")):
+    # ---- 3. calibration.json -----------------------------------------------
+    calib = {"cameras": [], "imu": imu_entries}
+    for cam_idx, cam_name in CONFIG_CAMERAS:
         cfg = cams_cfg[f"camera_{cam_idx}"]
         fx, fy, cx, cy = cfg["intrinsic"]
-        T_lc = build_T_lc(ext_cl, cam1_pose, cam_idx, args.extrinsic_mode, args.cam1_chain)
+        T_lc = build_T_lc(ext_cl, cfg["camera_pose"], cam_idx,
+                          args.extrinsic_mode, args.cam1_chain)
+        model = cfg.get("camera_model", "kb4")
+        if model == "kb4":
+            model, dist_keys = "OPENCV_FISHEYE", ("k1", "k2", "k3", "k4")
+        else:
+            model, dist_keys = "OPENCV", ("k1", "k2", "p1", "p2", "k3")
         calib["cameras"].append({
             "name": cam_name,
+            "id": cam_idx,
             "width": cfg["width"],
             "height": cfg["height"],
             "intrinsic": {"fl_x": fx, "fl_y": fy, "cx": cx, "cy": cy},
-            "distortion": {"model": "kb4",
-                           "params": dict(zip(("k1", "k2", "k3", "k4"), cfg["distortion"]))},
+            "distortion": {"model": model,
+                           "params": dict(zip(dist_keys, cfg["distortion"]))},
             "transform_from_lidar": T_lc_to_transform_from_lidar(T_lc),
         })
     with open(out_dir / "info" / "calibration.json", "w") as w:
         json.dump(calib, w, indent=2)
     print(f"[calib] wrote calibration.json (extrinsic_mode={args.extrinsic_mode}, "
-          f"cam1_chain={args.cam1_chain})")
+          f"cam1_chain={args.cam1_chain}, imu={args.imu_extrinsic_mode})")
 
-    # ---- 4. odom + las ------------------------------------------------------
+    # ---- 4. odom + las -----------------------------------------------------
     poses = np.loadtxt(str(poses_csv), delimiter=",", comments="#")
     poses_ns = poses.copy()
     poses_ns[:, 0] *= 1e9
@@ -442,6 +560,13 @@ def main():
                delimiter=",", fmt=["%.0f", "%.6f", "%.6f", "%.6f",
                                    "%.8f", "%.8f", "%.8f", "%.8f"])
     print(f"[odom] {len(poses)} poses -> odom-realtime.csv (ns)")
+
+    if imu_entries:
+        from scipy.spatial.transform import Rotation as _Rot
+        lever = np.einsum("nij,j->ni", _Rot.from_quat(poses[:, 4:8]).as_matrix(),
+                          T_il[:3, 3])
+        print(f"[imu] world-frame lever arm mean={lever.mean(0).round(4)} "
+              f"std={lever.std(0).round(4)} m (z={lever[:, 2].mean():+.4f} m)")
 
     las_dst = out_dir / "colorized-realtime.las"
     if not las_dst.exists():
@@ -452,71 +577,34 @@ def main():
             shutil.copy2(str(las_src), str(las_dst))
             print("[las] copied map.las")
 
-    # ---- 5. validation overlays (both extrinsic hypotheses) -----------------
+    # ---- 5. validation overlays (both extrinsic hypotheses) ----------------
     if args.validate:
         (out_dir / "validation").mkdir(exist_ok=True)
         for mode in ("a", "b"):
             res = make_validation_overlays(
-                las_dst, poses_csv, frames, cams_cfg, ext_cl, cam1_pose,
+                las_dst, poses_csv, frames, cams_cfg, ext_cl,
                 mode, args.cam1_chain, out_dir, args.validate_frame,
-                axis_align=args.axis_align)
+                axis_align=args.axis_align, T_il=T_il)
             print(f"[validate] mode={mode}: {res}")
-        print(f"[validate] see {out_dir / 'validation'} — pick the mode where "
+        print(f"[validate] see {out_dir / 'validation'} — pick the mode where the "
               f"points hug the surfaces, then rerun with --extrinsic_mode")
 
-    # ---- 6. summary ---------------------------------------------------------
+    # ---- 6. summary --------------------------------------------------------
     summary = dict(
-        xbin=str(xbin), frames=dict(cam0=n0, cam1=n1),
-        poses=len(poses),
+        xbin=str(xbin), frames=counts, poses=len(poses),
         extrinsic_mode=args.extrinsic_mode, cam1_chain=args.cam1_chain,
-        calib=cams_cfg,
-        extrinsic_camera_lidar=ext_cl,
+        imu_extrinsic_mode=args.imu_extrinsic_mode,
+        imu_lidar_transform=T_il.tolist() if imu_entries else None,
+        axis_align=args.axis_align,
+        calib=cams_cfg, extrinsic_camera_lidar=ext_cl,
     )
     with open(out_dir / "adapter_summary.json", "w") as w:
         json.dump(summary, w, indent=2, default=str)
 
-    # ---- 7. optional: run pipeline step1 ------------------------------------
-    if args.run_step1:
-        pipeline_output = Path(args.pipeline_output).resolve() if args.pipeline_output \
-            else (out_dir / "laser_sfm")
-        step1_out = pipeline_output / "01_lidar_colmap"
-        step1_out.mkdir(parents=True, exist_ok=True)
-        # stage frames where real_time_to_colmap.py --skip_extract expects them
-        for cam_name in ("left", "right"):
-            dst = step1_out / "cameras" / cam_name
-            dst.mkdir(parents=True, exist_ok=True)
-            src = out_dir / "cameras" / cam_name
-            for jpg in src.glob("*.jpg"):
-                tgt = dst / jpg.name
-                if not tgt.exists():
-                    try:
-                        os.link(str(jpg), str(tgt))
-                    except OSError:
-                        shutil.copy2(str(jpg), str(tgt))
-        cmd = [
-            args.step1_python,
-            str(Path(args.pipeline_root) / "real_time_to_colmap.py"),
-            "--data_dir", str(out_dir),
-            "--output_dir", str(step1_out),
-            "--undistort_mode", "fixed",
-            "--fmt", "txt",
-            "--num_points", str(args.num_points),
-            "--keep_radius", str(args.keep_radius),
-            "--axis_align", args.axis_align,
-            "--skip_extract",
-        ]
-        print(f"[step1] {' '.join(cmd)}")
-        ret = subprocess.call(cmd, cwd=args.pipeline_root)
-        if ret == 0:
-            (pipeline_output / ".step1_lidar_colmap.done").touch()
-            print("[step1] done; continue with:")
-            print(f'  python "{Path(args.pipeline_root) / "run_laser_sfm_pipeline.py"}" '
-                  f'--data_dir "{out_dir}" --output_dir "{pipeline_output}" --resume '
-                  f'--colmap_exe "<colmap.exe>"')
-        else:
-            raise SystemExit(f"[error] step1 exited with {ret}")
-
-    print(f"\n[done] pipeline data_dir ready: {out_dir}")
+    print(f"\n[done] data_dir ready: {out_dir}")
+    print("next: python lidar_tools/lidar_data_parser.py "
+          f'--data_dir "{out_dir}" --output_dir "{out_dir}" --skip_extract '
+          f"--axis_align {args.axis_align} --fmt bin")
 
 
 if __name__ == "__main__":

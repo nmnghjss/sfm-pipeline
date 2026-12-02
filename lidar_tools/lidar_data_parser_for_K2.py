@@ -607,12 +607,22 @@ def pose_to_colmap_qt(R_cw, t_cw):
 def build_body_to_lidar(imu_calib):
     """
     T_lidar_to_imu from calibration. We need T_imu_to_lidar = inverse.
-    If absent, assume identity.
+
+    calibration.json 里没有 imu 段时，这里只能退回单位阵 —— 等价于把 body/IMU
+    位姿直接当成激光位姿用，所有相机位置会整体偏掉 |t_il|（XGRIDS K2 约 9 cm），
+    表现为"点云与图像位姿之间的系统性偏移"。这种情况必须显式告警，不能静默返回。
     """
     if not imu_calib:
+        print("[calib][WARN] calibration.json 无 'imu' 段 -> T_imu_to_lidar = I，"
+              "body/IMU 位姿被当成激光位姿使用；相机中心会整体偏移 |t_il|"
+              "（XGRIDS K2 约 9 cm）。请用会把 extrinsic_imu_lidar.yaml 写进 "
+              "calibration.json 的适配脚本重新导出。")
         return np.eye(3), np.zeros(3)
     imu = imu_calib[0]
     T_li = imu.get("lidar_to_imu_transform", {})
+    if "rotation" not in T_li or "position" not in T_li:
+        print(f"[calib][WARN] imu[0].lidar_to_imu_transform 不完整 "
+              f"(keys={sorted(T_li)})，缺失部分按 单位旋转/零平移 处理")
     R_li = np.array(T_li.get("rotation", np.eye(3)), dtype=np.float64)
     t_li = np.array(T_li.get("position", [0.0, 0.0, 0.0]), dtype=np.float64)
     R_il, t_il = invert_pose(R_li, t_li)
@@ -655,6 +665,12 @@ def align_to_colmap_axis(R_wc, t_wc, mode):
 def build_camera_pose(R_wi, t_wi, R_il, t_il, R_lc, t_lc):
     """
     T_wc = T_wi * T_il * T_lc
+
+    三个量都必需：
+      T_wi  odom 输出的 body(IMU) 位姿
+      T_il  IMU -> LiDAR 杆臂（来自 calibration.json 的 imu 段，缺失即为单位阵，
+            会让相机整体偏移 |t_il|）
+      T_lc  相机在激光系中的位姿
     """
     R_wl = R_wi @ R_il
     t_wl = R_wi @ t_il + t_wi
@@ -815,7 +831,7 @@ def main():
                              "transforms.json/ImgPose.txt.")
     parser.add_argument("--las_path", type=str, default=None,
                         help="path to LAS point cloud, relative to data_dir "
-                            "(default: <data_dir>/colorized.las)")
+                            "(default: <data_dir>/colorized-realtime.las)")
     parser.add_argument("--mcap_path", type=str, default=None,
                         help="path to data_raw.mcap (default: <data_dir>/data/data_raw.mcap)")
     parser.add_argument("--axis_align", type=str, default="none",
@@ -824,14 +840,14 @@ def main():
                              "default 'none' keeps the device/COLMAP OpenCV convention (Y down, Z front). "
                              "Use 'x180' to match the manufacturer's transforms.json / 3DGS convention "
                              "(Y up, Z back), which is rotated 180 degrees around X relative to COLMAP.")
-    parser.add_argument("--num_points", type=int, default=500000,
+    parser.add_argument("--num_points", type=int, default=3000000,
                         help="target number of points in the two-stage down-sampling")
     parser.add_argument("--voxel_size", type=float, default=0.5,
                         help="voxel edge length for the second sampling stage")
     parser.add_argument("--random_ratio", type=float, default=1.0,
                         help="fraction of points sampled uniformly at random in the first stage")
     parser.add_argument("--fmt", choices=["txt", "bin", "both"], default="txt",
-                        help="COLMAP sparse model output format (default: bin)")
+                        help="COLMAP sparse model output format (default: txt)")
     parser.add_argument("--max_workers", type=int, default=0,
                         help="parallel workers for undistortion; 0 means auto (60%% of CPU cores)")
     parser.add_argument("--undistort_interp", choices=["nearest", "linear", "cubic", "lanczos4"],
@@ -866,7 +882,9 @@ def main():
     print("[calib] loaded cameras:", list(cams.keys()))
 
     R_il, t_il = build_body_to_lidar(imu_calib)
-    print(f"[calib] T_imu_to_lidar t={t_il} (approx identity rotation)")
+    _ang = np.degrees(np.arccos(np.clip((np.trace(R_il) - 1.0) / 2.0, -1.0, 1.0)))
+    print(f"[calib] T_imu_to_lidar: t={np.round(t_il, 4)} "
+          f"(|t|={np.linalg.norm(t_il):.4f} m), rotation={_ang:.2f} deg")
 
     # ------------------------------------------------------------------
     # 2. Odom
@@ -879,6 +897,11 @@ def main():
     print(f"[odom] {len(odom_stamps)} poses, "
           f"freq={1e9/np.median(np.diff(odom_stamps)):.2f} Hz, "
           f"duration={(odom_stamps[-1]-odom_stamps[0])/1e9:.2f} s")
+    if np.any(t_il):
+        _lever = np.einsum("nij,j->ni", R.from_quat(odom_quat).as_matrix(), t_il)
+        print(f"[calib] 世界系杆臂 mean={_lever.mean(0).round(4)} "
+              f"std={_lever.std(0).round(4)} m（缺失 imu 段时就是点云与位姿的"
+              f"系统性偏移量）")
     timer.finish()
 
     timer.start("extract images from mcap")
