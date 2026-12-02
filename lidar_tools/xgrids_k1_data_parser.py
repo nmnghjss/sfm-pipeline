@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-xgrids_to_pipeline.py
-=====================
+xgrids_k1_data_parser.py
+========================
 把 XGRIDS（其域）Lixel K1 的一次采集目录适配成 lidar_data_parser.py 的输入布局。
 
 输入（一次采集目录）：
@@ -24,7 +24,7 @@ xgrids_to_pipeline.py
 用法
 ----
     # 1) 适配
-    python lidar_tools/xgrids_to_pipeline.py \\
+    python lidar_tools/xgrids_k1_data_parser.py \\
         --data_dir   <采集目录> \\
         --output_dir <采集目录>/pipeline_input
 

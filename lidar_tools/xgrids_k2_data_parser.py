@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-xgrids_to_sfm_for_k2.py
-=======================
+xgrids_k2_data_parser.py
+========================
 一条命令把 XGRIDS（其域）Lixel K2 采集目录直接构建成 COLMAP 模型。
 
-合并了 xgrids_to_pipeline_for_k2.py（XBAG 解析 / 标定提取 / 位姿组装）与
-lidar_data_parser_for_K2.py（去畸变 / odom 插值 / 稀疏模型写出）的功能，
-输出目录按 lidar_data_parser.py 的布局组织。
+原先是 xgrids_to_pipeline_for_k2.py（XBAG 解析 / 标定提取 / 位姿组装）+
+lidar_data_parser_for_K2.py（去畸变 / odom 插值 / 稀疏模型写出）两步，现已合并进
+本脚本（那两个文件已删除）；输出目录沿用 lidar_data_parser.py 的布局。
 
 输入（一次采集目录）：
     <data_dir>/<name>.xbin              XBAG 容器（H.264 视频流 + 标定包）
@@ -46,15 +46,15 @@ lidar_data_parser_for_K2.py（去畸变 / odom 插值 / 稀疏模型写出）的
 用法
 ----
     # 完整流程
-    python lidar_tools/xgrids_to_sfm_for_k2.py \\
+    python lidar_tools/xgrids_k2_data_parser.py \\
         --data_dir   "E:\\lidar-data\\qiyu-data\\9-白色的车-快" \\
         --output_dir "E:\\lidar-data\\qiyu-data\\9-白色的车-快\\colmap"
 
     # 先跑验证图，确认外参方向
-    python lidar_tools/xgrids_to_sfm_for_k2.py --data_dir ... --output_dir ... --validate
+    python lidar_tools/xgrids_k2_data_parser.py --data_dir ... --output_dir ... --validate
 
     # 复用已解码 / 已去畸变的图像，只重算位姿与模型（迭代调参用）
-    python lidar_tools/xgrids_to_sfm_for_k2.py --data_dir ... --output_dir ... \\
+    python lidar_tools/xgrids_k2_data_parser.py --data_dir ... --output_dir ... \\
         --skip_decode --skip_undistort
 """
 
@@ -389,7 +389,7 @@ def align_to_colmap_axis(R_wc, t_wc, mode):
     """在相机系上右乘 R_fix；只改姿态，不改相机中心。
 
     本脚本把 R_fix 直接并进 T_lc（等价），这里保留函数以便和
-    lidar_data_parser_for_K2.align_to_colmap_axis 对照。
+    lidar_data_parser.align_to_colmap_axis 对照。
     """
     if mode == "none":
         return R_wc, t_wc
