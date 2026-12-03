@@ -18,6 +18,7 @@ from sfm.mapper_cmd import (
 )
 from utils.record_param import record_args
 from utils.utils import (
+    delete_directory,
     run_subprocess,
     check_operating_system,
     count_images_in_dir_recursive,
@@ -36,6 +37,7 @@ from sfm.database import (
     read_all_keypoints,
     get_matched_image_pairs,
     sample_calibration_image_list,
+    ensure_rigs_and_frames,
 )
 from utils.visualization import visualize_image_pairs, draw_keypoints_on_image
 from utils.image_utils import (
@@ -313,12 +315,12 @@ print(f"Detected operating system: {os_type}")
 if os_type == 'Windows':
     # colmap_path = os.path.join(current_path, "colmap-x64-windows-cuda-4.0.4/bin/colmap.exe")
     # colmap_path = os.path.join(current_path, "Release-colmap-ch/colmap.exe")
-    # colmap_path = "D:\\Codes\\Study\\colmap\\build\\src\\colmap\\exe\\Release\\colmap.exe"
+    colmap_path = "D:\\Codes\\Study\\colmap\\build\\src\\colmap\\exe\\Release\\colmap.exe"
     # colmap_path = "D:\\Programs\\colmap-x64-windows-cuda-4.2.1\\bin\\colmap.exe"
     # colmap_path = "D:\\Programs\\Release-colmap-dev-4.3.0-wl-20261120\\colmap.exe"
     # colmap_path = os.path.join(current_path, "Release-main_261119/colmap.exe")
     # colmap_path = os.path.join(current_path, "Release-colmap-dev-4.3.0-wl-20261016/colmap.exe")
-    colmap_path = os.path.join(current_path, "Release-colmap-dev-4.3.0-wl-20261201/colmap.exe")
+    # colmap_path = os.path.join(current_path, "Release-colmap-dev-4.3.0-wl-20261201/colmap.exe")
     
 else:
     colmap_path = "colmap"
@@ -1128,6 +1130,19 @@ if args.visualize_matches:
 # input("Press Enter to start mapper or refine...")
 mapper_log_path = os.path.join(output_path, "mapper.log")
 log_stage(logger, "Starting mapper ...")
+
+# The database is pre-populated from the prior model (cameras and images are
+# written directly through sqlite), so colmap feature_extractor had no reason to
+# create a frame for these already existing images. Give them their frames now:
+# otherwise DatabaseCache falls back to "one frame per image, rig_id ==
+# camera_id", which only matches the rigs written by the feature extractor by
+# coincidence, and the mapper aborts with
+# "Check failed: rig.HasSensor(data_id.sensor_id)" as soon as the camera
+# numbering differs from the image processing order (e.g. a "front/" folder
+# sorting before "left/"). No-op for databases that already have frames.
+# ensure_rigs_and_frames() logs the number of frames it wrote, if any.
+ensure_rigs_and_frames(database_path, logger)
+
 mapper_start = time.time()
 if args.mapper == "acc":
     log_stage(logger, "Using incremental mapper with acc mode ...")
@@ -1496,6 +1511,13 @@ if args.pose_prior:
 else:
     logger.info("No prior sparse directory specified; keeping aligned point-cloud files")
 
+
+# --------------------------
+# Remove flexglue descriptor cache
+# --------------------------
+if os.path.isdir(flexglue_descriptor_dir_path) and os.path.abspath(flexglue_descriptor_dir_path) != os.path.abspath(output_path):
+    delete_directory(flexglue_descriptor_dir_path)
+    logger.info(f"Removed flexglue descriptor cache directory: {flexglue_descriptor_dir_path}")
 
 # --------------------------
 # Timing summary

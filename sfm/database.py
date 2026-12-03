@@ -1316,6 +1316,125 @@ def write_keypoints_to_database(db, image_id: int, keypoints: np.ndarray, descri
         logger.warning(f"Failed to write features to database for image {image_id}: {e}")
 
 
+def ensure_rigs_and_frames(database_path: str, logger: logging.Logger = None) -> int:
+    """
+    Give every image of a pre-populated database its own frame.
+
+    ``initialize_colmap_database()`` writes cameras and images directly through
+    sqlite, i.e. without rigs/frames. ``colmap feature_extractor`` then creates
+    one rig per camera in image processing order, but writes no frame for these
+    already existing images (it only does so for the images it inserts itself).
+    ``DatabaseCache`` therefore falls back to "one frame per image, rig_id ==
+    camera_id", which matches those rigs only by coincidence: as soon as the
+    camera numbering differs from the image processing order (e.g. a "front/"
+    folder sorting before "left/"), ``Reconstruction::AddFrame`` aborts with
+    "Check failed: rig.HasSensor(data_id.sensor_id)".
+
+    Writing the missing frames here restores the invariant DatabaseCache
+    expects: every image belongs to exactly one frame, and that frame's rig
+    contains the image's camera as a sensor. Existing rigs (e.g. a real
+    rig_configurator layout) are reused; a camera without any rig gets a
+    trivial single-camera rig. This is a no-op when the database already has
+    frames, when COLMAP has not opened the database yet (the rigs/frames tables
+    do not exist), or when the database does not exist.
+
+    Args:
+        database_path: Path to the COLMAP database
+        logger: Optional logger instance
+
+    Returns:
+        Number of frames written (0 when the database was left untouched).
+    """
+    if logger is None:
+        logger = logging.getLogger()
+
+    if not os.path.exists(database_path):
+        return 0
+
+    con = sqlite3.connect(database_path)
+    try:
+        cur = con.cursor()
+        tables = {
+            row[0]
+            for row in cur.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        if not {"rigs", "rig_sensors", "frames", "frame_data"} <= tables:
+            # COLMAP has not opened this database yet, so it has no rig/frame
+            # schema; it will create the tables and synthesize rigs/frames by
+            # itself once rigs/frames are both empty.
+            return 0
+        if cur.execute("SELECT COUNT(*) FROM frames").fetchone()[0] > 0:
+            return 0
+
+        # camera id -> rig id, honouring both reference and non-reference
+        # sensors of a multi-camera rig.
+        camera_to_rig = {}
+        for rig_id, sensor_id in cur.execute(
+            "SELECT rig_id, ref_sensor_id FROM rigs WHERE ref_sensor_type = 0"
+        ):
+            camera_to_rig.setdefault(sensor_id, rig_id)
+        for rig_id, sensor_id in cur.execute(
+            "SELECT rig_id, sensor_id FROM rig_sensors WHERE sensor_type = 0"
+        ):
+            camera_to_rig.setdefault(sensor_id, rig_id)
+
+        # Cameras without any rig get a trivial single-camera rig.
+        next_rig_id = cur.execute(
+            "SELECT COALESCE(MAX(rig_id), 0) FROM rigs"
+        ).fetchone()[0] + 1
+        for (camera_id,) in cur.execute(
+            "SELECT camera_id FROM cameras ORDER BY camera_id"
+        ).fetchall():
+            if camera_id not in camera_to_rig:
+                cur.execute(
+                    "INSERT INTO rigs(rig_id, ref_sensor_id, ref_sensor_type) "
+                    "VALUES (?, ?, 0)",
+                    (next_rig_id, camera_id),
+                )
+                camera_to_rig[camera_id] = next_rig_id
+                next_rig_id += 1
+
+        # One frame per image; the frame id is the image id, which keeps the
+        # mapping debuggable and is unique because the table is empty here.
+        # The rows are fetched up front: reusing the cursor for the INSERTs
+        # below would otherwise terminate the iteration after the first row.
+        num_frames = 0
+        for image_id, camera_id in cur.execute(
+            "SELECT image_id, camera_id FROM images"
+        ).fetchall():
+            cur.execute(
+                "INSERT INTO frames(frame_id, rig_id) VALUES (?, ?)",
+                (image_id, camera_to_rig[camera_id]),
+            )
+            cur.execute(
+                "INSERT INTO frame_data(frame_id, data_id, sensor_id, sensor_type) "
+                "VALUES (?, ?, ?, 0)",
+                (image_id, image_id, camera_id),
+            )
+            num_frames += 1
+
+        # Every image must be reachable from exactly one frame, otherwise the
+        # mapper would fail later with a much less obvious error.
+        missing = cur.execute(
+            "SELECT COUNT(*) FROM images i "
+            "LEFT JOIN frame_data fd ON fd.data_id = i.image_id AND fd.sensor_type = 0 "
+            "WHERE fd.frame_id IS NULL"
+        ).fetchone()[0]
+        if missing:
+            con.rollback()
+            raise RuntimeError(f"{missing} images are left without a frame")
+
+        con.commit()
+    finally:
+        con.close()
+
+    logger.info(
+        f"Initialized rigs/frames for {num_frames} pre-existing images "
+        f"({len(camera_to_rig)} cameras, database was populated without frames)"
+    )
+    return num_frames
+
+
 def batch_write_keypoints_to_database(db, keypoints_list: list, feature_type: int = 0, logger=None):
     """
     Batch write multiple images' keypoints and descriptors to COLMAP database in a single transaction.
